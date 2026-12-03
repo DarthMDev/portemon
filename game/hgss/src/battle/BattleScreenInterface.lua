@@ -112,7 +112,7 @@ end
 -- Bag regions follow the retail hitbox order above so paint and taps
 -- agree with the decomp geometry; party rows keep the paired modal
 -- paint geometry (bag pocket stepping is retired: pockets change through
--- the pocket menu). Footer controls expose Back and learning Confirm.
+-- the pocket menu). Footer controls expose Back.
 ---@param child table<string, unknown>? detached child view under mapping
 ---@return table<integer, table<string, unknown>>? child hit regions, nil while the child is not interactive
 local function childRegions(child)
@@ -137,6 +137,8 @@ local function childRegions(child)
     or wrapperPage == "summary"
     or wrapperPage == "moves"
     or wrapperPage == "move_detail"
+    or wrapperPage == "learn_move"
+    or wrapperPage == "forget_move"
   if
     not isWrapper
     and (child.kind == "bag" or child.kind == "party" or child.kind == "target")
@@ -144,9 +146,6 @@ local function childRegions(child)
     and type(native.layout) == "table"
   then
     return { { id = "native", x = 0, y = 0, w = 256, h = 192 } }
-  end
-  if child.kind == "learn" and type(child.confirmation) == "table" then
-    return BattleMenuRegions.forLayout("two-option")
   end
   if child.kind == "bag" and child.empty ~= true then
     return retailBagHitRegions(child)
@@ -179,15 +178,8 @@ local function childRegions(child)
       end
     end
   end
-  if child.cancellable == true or child.kind == "learn" then
-    if child.kind == "learn" then
-      regions[#regions + 1] = { id = "back", x = 8, y = 172, w = 240, h = 20 }
-    else
-      regions[#regions + 1] = { id = "back", x = 8, y = 152, w = 80, h = 40 }
-    end
-  end
-  if child.kind == "learn" and type(child.confirmation) == "table" then
-    regions[#regions + 1] = { id = "confirm", x = 8, y = 152, w = 240, h = 20 }
+  if child.cancellable == true then
+    regions[#regions + 1] = { id = "back", x = 8, y = 152, w = 80, h = 40 }
   end
   return regions
 end
@@ -239,6 +231,22 @@ local function mapDialogue(event, view)
     return { type = "navigate", direction = event.direction, pointerId = event.pointerId }
   end
   return nil
+end
+
+-- Narration owns input exactly when the timeline shows it: the
+-- menu-owned narration and outcome modes always do, while the
+-- resolution and intro modes do only while a message or stat window
+-- is up, so settled surfaces claim no tap.
+---@param view table<string, unknown> internal semantic snapshot under mapping
+---@return boolean true while narration owns input
+local function hasDialogue(view)
+  if type(view) ~= "table" then
+    return false
+  end
+  if type(view.levelUpStats) == "table" then
+    return true
+  end
+  return type(view.message) == "string" and view.message ~= ""
 end
 
 ---@param event table<string, unknown> session-inverted logical input
@@ -325,9 +333,10 @@ local function regionsFor(view)
     return targetRegions(view)
   elseif mode == "child" then
     return childRegions(view.childView --[[@as table<string, unknown>?]])
-  elseif mode == "shift" or mode == "use-next" then
-    -- The held Shift offer and the wild replacement offer answer through
-    -- the source Yes/No planes behind their staged questions.
+  elseif mode == "shift" or mode == "use-next" or mode == "confirm" then
+    -- The held Shift offer, the wild replacement offer, and the learn
+    -- asking questions answer through the source Yes/No planes behind
+    -- their staged questions.
     return BattleMenuRegions.forLayout("two-option")
   elseif mode == "outcome" and view.completionQuestion == true then
     -- The capture-nickname Yes/No question answers through the source
@@ -345,12 +354,7 @@ local function scopeFor(view)
     return "moves"
   elseif mode == "target" then
     return "target"
-  elseif mode == "child" and type(view.childView) == "table" then
-    local child = view.childView --[[@as table<string, unknown>]]
-    if child.kind == "learn" and type(child.confirmation) == "table" then
-      return "two-option"
-    end
-  elseif mode == "shift" or mode == "use-next" then
+  elseif mode == "shift" or mode == "use-next" or mode == "confirm" then
     return "two-option"
   elseif mode == "outcome" and view.completionQuestion == true then
     return "two-option"
@@ -367,7 +371,7 @@ local function inputScopeFor(view)
   if mode == "outcome" and view.completionQuestion == true then
     return "two-option"
   end
-  if mode == "shift" or mode == "use-next" then
+  if mode == "shift" or mode == "use-next" or mode == "confirm" then
     return mode --[[@as string]]
   end
   return scopeFor(view)
@@ -480,6 +484,12 @@ local function mapBattleInput(event, view, plan)
       end
       return nil
     end
+    return mapDialogue(event, view)
+  end
+  if (view.mode == "awaiting_resolution" or view.mode == "intro") and hasDialogue(view) then
+    -- Resolution and intro narration own the same full-surface dialogue
+    -- tap as the menu-owned narration modes, so a tap acknowledges the
+    -- shown message or stat window while the timeline plays.
     return mapDialogue(event, view)
   end
   if regions == nil then

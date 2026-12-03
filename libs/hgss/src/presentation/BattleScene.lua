@@ -2259,15 +2259,53 @@ function BattleScene:installBackgroundLayer(key, payload)
   assert(payload.character.depth == 3, "battle effect backgrounds use 4bpp tiled characters")
   assert(type(payload.character.tiles) == "string", "effect BG character slots carry packed tile bytes")
   local screen = payload.screen
-  local base = assert(self._background, "effect layers require the persistent BG3 scene")
-  local baseMap = base.map --[[@as table<string, unknown>]]
-  assert(screen.width == baseMap.width and screen.height == baseMap.height, "effect layers share the native canvas")
+  assert(type(screen) == "table", "effect layers carry their staged screen")
+  assert(self._background ~= nil, "effect layers require the persistent BG3 scene")
+  -- Retail effect backdrops replace BG3 with their own canvas: the
+  -- persistent battle plane is 512x256 for scrolling while several effect
+  -- backgrounds (including FLY's sky) decode to 256x256. The replacement
+  -- renders as-is over the 256x192 viewport, so no canvas equality with
+  -- the persistent plane is required. NitroBg3 still enforces tile
+  -- alignment and entry coverage for the staged screen itself.
+  assert(type(screen.width) == "number", "effect layers carry their screen width")
+  assert(type(screen.height) == "number", "effect layers carry their screen height")
+  -- Retail effect palettes ride the shared MAIN_BG buffer at slot 0x90
+  -- (battle_anim_system.c BattleAnimBackground_LoadGraphics:
+  -- PaletteData_LoadNarc(..., PLTTBUF_MAIN_BG, 0x20, 0x90)): sixteen
+  -- staged colors land at hardware indices 144..159 while the other 240
+  -- keep the persistent battle palette. Screens address hardware banks
+  -- directly (every shipped backdrop references bank 9, most mixed with
+  -- bank 0), so a bare 16-color palette crashes the rasterizer on any
+  -- bank-9 texel (FLY's sky was the first report). Merge exactly like
+  -- hardware: start from the persistent 256 and overwrite the effect
+  -- window with the first sixteen staged colors (native size 0x20 keeps
+  -- only the first sixteen even when the NCLR carries more).
+  local staged = payload.palette
+  assert(
+    type(staged) == "table" and type(staged.colors) == "table" and #staged.colors >= 16,
+    "effect layers carry at least sixteen staged palette colors"
+  )
+  local persistent = self._background.palette
+  local baseColors = type(persistent) == "table" and persistent.colors or nil
+  local merged = {}
+  for index = 1, 256 do
+    local base = type(baseColors) == "table" and baseColors[index] or nil
+    if type(base) == "table" then
+      merged[index] = { r = base.r, g = base.g, b = base.b }
+    else
+      merged[index] = { r = 0, g = 0, b = 0 }
+    end
+  end
+  for index = 1, 16 do
+    local color = staged.colors[index]
+    merged[144 + index] = { r = color.r, g = color.g, b = color.b }
+  end
   self._backgroundLayers[#self._backgroundLayers + 1] = {
     key = key,
     rasterizer = NitroBg3.new({
       characters = payload.character.tiles,
       map = screen,
-      palette = payload.palette,
+      palette = { colors = merged },
       colorMode = "4bpp",
       transparentZero = true,
     }),

@@ -93,10 +93,8 @@ local function snapshot(mode, overrides)
       { slot = 2, name = "TAIL WHIP", pp = 0, maxPp = 30, moveType = "NORMAL", enabled = false, reason = "no PP left" },
       { slot = 3, enabled = false, reason = "empty" },
     },
-    partyRoster = {
-      { slot = 0, hp = 52, maxHp = 52 },
-    },
-    foeCount = 1,
+    ownBalls = { 1, 0, 0, 0, 0, 0 },
+    foeBalls = { 1, 0, 0, 0, 0, 0 },
     arrowFrame = 0,
     childIntent = nil,
     slotGeometry = manifest.battlefield.slots,
@@ -961,21 +959,19 @@ function T.child_footer_wording_matches_across_compact_and_paired_draws()
       title = nil,
     },
     {
+      -- Retail learn/forget pages paint through the wrapper pages
+      -- alone: no invented title, guidance, or occupancy rides either
+      -- modal.
       name = "learn",
       child = {
         kind = "learn",
+        partyPage = "learn_move",
+        focusId = "learn:0",
         incomingMove = "EMBER",
-        focusId = "move:0",
-        rows = {
-          { id = "move:0", label = "TACKLE", detail = "NORMAL", enabled = true },
-          { id = "move:1", label = "GROWL", detail = "NORMAL", enabled = true },
-          { id = "move:2", label = "SPLASH", detail = "NORMAL", enabled = false },
-          { id = "move:3", label = "REST", detail = "PSYCHIC", enabled = true },
-        },
       },
       caption = nil,
       occupancy = nil,
-      title = "Forget a move for EMBER?",
+      title = nil,
     },
     {
       name = "move",
@@ -1003,7 +999,6 @@ function T.child_footer_wording_matches_across_compact_and_paired_draws()
   }
   local captions = {
     "Select an item.",
-    "Select a move to forget.",
     "Restore which move?",
   }
   for _, case in ipairs(cases) do

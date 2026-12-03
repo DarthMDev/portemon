@@ -2382,6 +2382,21 @@ BattlePresentationSources.MESSAGE_RECORDS = {
   -- attempting escape before any reserve enters. Runtime reaches it only
   -- through the semantic useNextPrompt route on wild replacements.
   ["battle/prompt/use-next"] = { bank = "scriptController", messageId = 11 },
+  -- Source level-up forget-a-move beats behind Task_GetExp
+  -- (battle_command.c, bank 197 messages 1178-1191): the wants/cant
+  -- narration precedes the forget question, the which-move line precedes
+  -- the party menu, well-then precedes the give-up question, and the
+  -- poof/forgot/and beats precede the learned line. The two Yes/No
+  -- questions answer through the staged two-option planes.
+  ["battle/narration/wants-to-learn"] = { bank = "scriptController", messageId = 1178 },
+  ["battle/narration/cant-learn-more"] = { bank = "scriptController", messageId = 1179 },
+  ["battle/learn/prompt/forget-another"] = { bank = "scriptController", messageId = 1180 },
+  ["battle/narration/which-move"] = { bank = "scriptController", messageId = 1183 },
+  ["battle/narration/well-then"] = { bank = "scriptController", messageId = 1184 },
+  ["battle/learn/prompt/give-up"] = { bank = "scriptController", messageId = 1185 },
+  ["battle/narration/one-two-poof"] = { bank = "scriptController", messageId = 1189 },
+  ["battle/narration/forgot-move"] = { bank = "scriptController", messageId = 1190 },
+  ["battle/narration/and-dots"] = { bank = "scriptController", messageId = 1191 },
   -- Source catching-tutorial select prompt on the throwing turn
   -- (battle_controller_opponent.c PRINT_PROMPT: msg_0197_01226 plus the
   -- lesson author's trainer gender), printed at text speed before the
@@ -2587,6 +2602,37 @@ BattlePresentationSources.MESSAGE_RECORDS = {
   ["battle/narration/charged/own"] = { bank = "scriptController", messageId = 487 },
   ["battle/narration/charged/wild"] = { bank = "scriptController", messageId = 488 },
   ["battle/narration/charged/foe"] = { bank = "scriptController", messageId = 489 },
+  -- Semi-invulnerable charge strikes voice their own move-script line on
+  -- the setup turn (msg_0197_00211 onward), not the generic Charge
+  -- subscript line 487 that only the status move CHARGE prints. Each
+  -- triple follows the own/wild/foe bank layout beside the generic one.
+  ["battle/narration/charged/RAZOR_WIND/own"] = { bank = "scriptController", messageId = 211 },
+  ["battle/narration/charged/RAZOR_WIND/wild"] = { bank = "scriptController", messageId = 212 },
+  ["battle/narration/charged/RAZOR_WIND/foe"] = { bank = "scriptController", messageId = 213 },
+  ["battle/narration/charged/SOLAR_BEAM/own"] = { bank = "scriptController", messageId = 214 },
+  ["battle/narration/charged/SOLAR_BEAM/wild"] = { bank = "scriptController", messageId = 215 },
+  ["battle/narration/charged/SOLAR_BEAM/foe"] = { bank = "scriptController", messageId = 216 },
+  ["battle/narration/charged/SKULL_BASH/own"] = { bank = "scriptController", messageId = 217 },
+  ["battle/narration/charged/SKULL_BASH/wild"] = { bank = "scriptController", messageId = 218 },
+  ["battle/narration/charged/SKULL_BASH/foe"] = { bank = "scriptController", messageId = 219 },
+  ["battle/narration/charged/SKY_ATTACK/own"] = { bank = "scriptController", messageId = 220 },
+  ["battle/narration/charged/SKY_ATTACK/wild"] = { bank = "scriptController", messageId = 221 },
+  ["battle/narration/charged/SKY_ATTACK/foe"] = { bank = "scriptController", messageId = 222 },
+  ["battle/narration/charged/FLY/own"] = { bank = "scriptController", messageId = 223 },
+  ["battle/narration/charged/FLY/wild"] = { bank = "scriptController", messageId = 224 },
+  ["battle/narration/charged/FLY/foe"] = { bank = "scriptController", messageId = 225 },
+  ["battle/narration/charged/DIG/own"] = { bank = "scriptController", messageId = 226 },
+  ["battle/narration/charged/DIG/wild"] = { bank = "scriptController", messageId = 227 },
+  ["battle/narration/charged/DIG/foe"] = { bank = "scriptController", messageId = 228 },
+  ["battle/narration/charged/DIVE/own"] = { bank = "scriptController", messageId = 229 },
+  ["battle/narration/charged/DIVE/wild"] = { bank = "scriptController", messageId = 230 },
+  ["battle/narration/charged/DIVE/foe"] = { bank = "scriptController", messageId = 231 },
+  ["battle/narration/charged/BOUNCE/own"] = { bank = "scriptController", messageId = 232 },
+  ["battle/narration/charged/BOUNCE/wild"] = { bank = "scriptController", messageId = 233 },
+  ["battle/narration/charged/BOUNCE/foe"] = { bank = "scriptController", messageId = 234 },
+  ["battle/narration/charged/SHADOW_FORCE/own"] = { bank = "scriptController", messageId = 1082 },
+  ["battle/narration/charged/SHADOW_FORCE/wild"] = { bank = "scriptController", messageId = 1083 },
+  ["battle/narration/charged/SHADOW_FORCE/foe"] = { bank = "scriptController", messageId = 1084 },
   ["battle/narration/substitute-broke/own"] = { bank = "scriptController", messageId = 357 },
   ["battle/narration/substitute-broke/wild"] = { bank = "scriptController", messageId = 358 },
   ["battle/narration/substitute-broke/foe"] = { bank = "scriptController", messageId = 359 },

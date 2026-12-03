@@ -65,7 +65,7 @@ local POKEGEAR_SAMPLER = { wrapX = "clamp", wrapY = "clamp", minFilter = "linear
 ---@field splRandomState table<string, integer>? borrowed boot stream record shared by one boot
 ---@field derivedAssets table<string, function>? semantic derived-asset host
 ---@field martStockResolver (fun(descriptor: table<string, unknown>, context: table<string, unknown>, catalog: table<string, unknown>): table<string, unknown>)? game-root provider for live script mart stock
----@field preparedEntry table<string, unknown>? one-shot staged New Game entry; the runtime claims its loader and queue
+---@field preparedEntry table<string, unknown>? one-shot staged entry; the runtime claims its loader, queue, and the prepared coverage
 
 ---@class FieldState
 ---@field runtime FieldRuntime?
@@ -280,6 +280,11 @@ function FieldState.new(game, options)
     local function currentFieldCamera()
       return runtime.camera
     end
+    local fieldPresentationResources =
+      assert(self.presentationResources, "the presented battle envelope borrows its field presentation resources")
+    local function resolveFieldPokedex()
+      return fieldPresentationResources:pokedex() --[[@as table<string, unknown>]]
+    end
     local summaryManifest =
       assert(self.presentationResources.summaryManifest, "battle evolution summaries borrow the field Summary family")
     local function acquireSummaryPreparation()
@@ -341,7 +346,9 @@ function FieldState.new(game, options)
         },
       },
       summary = summary,
-      pokedex = self.presentationResources:pokedex(),
+      -- Resolved only when a battle launches: field entry never
+      -- materializes the lazily owned pokedex leaf for an idle envelope.
+      pokedex = resolveFieldPokedex,
       itemCatalog = assert(runtime.itemCatalog, "the presented battle envelope borrows its item catalog"),
       monCatalog = assert(runtime.monCatalog, "the presented battle envelope borrows its mon catalog"),
       bagCursor = runtime.bagCursor,
@@ -556,11 +563,13 @@ function FieldState:update(dt)
   local pendingCutIn = cue and cue:cutInAdmissionRequest() or nil
   if pendingCutIn ~= nil and self.presentationResources ~= nil then
     pendingCutIn.playerGender = self.runtime.playerData.profile.gender == 1 and "female" or "male"
-    local receipt = assert(
-      self.presentationResources:prepareFieldMoveCutIn(pendingCutIn),
-      "active cut-in preparation returns its request receipt"
-    )
-    assert(cue.admitCutIn, "field-move cue owns presentation admission receipt")(cue, receipt)
+    -- A cold portrait page holds admission for a later update: the cue
+    -- timeline waits for its receipt, so the cut-in simply starts once the
+    -- demanded page is staged.
+    local receipt = self.presentationResources:prepareFieldMoveCutIn(pendingCutIn, self.runtime.derivedAssets)
+    if receipt ~= nil then
+      assert(cue.admitCutIn, "field-move cue owns presentation admission receipt")(cue, receipt)
+    end
   end
   local landing = cue and cue:landingPresentation() or nil
   if landing ~= nil and self.presentationResources ~= nil then
@@ -2336,14 +2345,17 @@ function FieldState:_drawPhoneCallWindow(resources, appStatus)
 end
 
 -- Draws the script-owned Town map and Fly selector through the shared
--- presentation pipeline: the plan carries its own leaf renderer and
--- content, framed by nothing. Statuses without a view or plan draw
--- nothing instead of failing the field frame.
+-- application pipeline: the published plan's own leaf renderers draw one
+-- pane per surface, then the selected outer frame paints over them like
+-- every other framed field app. A frameless legacy plan (hosts without
+-- display facts) draws through its own leaf renderer directly.
+-- Statuses without a view or plan draw nothing instead of failing the
+-- field frame.
 ---@param resources FieldPresentationResources
 ---@param appStatus table<string, unknown> the script host status
 function FieldState:_drawScriptFlyMap(resources, appStatus)
   local plan = appStatus.presentation --[[@as table<string, unknown>]]
-  if type(plan) ~= "table" or type(plan.render) ~= "function" then
+  if type(plan) ~= "table" then
     return
   end
   local graphics = assert(love and love.graphics, "companion drawing requires its host graphics namespace")
@@ -2355,6 +2367,25 @@ function FieldState:_drawScriptFlyMap(resources, appStatus)
     textRenderer = resources.textRenderer,
     phoneNameTextRenderer = resources.phoneNameTextRenderer,
   }, appStatus, plan)
+  local frames = plan.frames --[[@as table[] ]]
+  if type(frames) == "table" and #frames > 0 then
+    local window = assert(resources.windowRenderer, "companion frame drawing needs its window renderer")
+    local frameIndex =
+      assert(resources.applicationFrameIndex, "companion frame drawing needs its application frame index")
+    graphics.push("all")
+    local ok, err = pcall(function()
+      for _, frame in ipairs(frames) do
+        LogicalSurface.draw(graphics, assert(frame.placement, "the outer frame carries its placement"), function()
+          local contentBox = assert(frame.contentBox, "the outer frame carries its content box")
+          window:drawApplicationFrame(contentBox, frameIndex)
+        end)
+      end
+    end)
+    graphics.pop()
+    if not ok then
+      error(err, 0)
+    end
+  end
 end
 
 -- Draws the incoming-call notice while the coordinator rings: the shared
@@ -2794,7 +2825,8 @@ function FieldState:draw()
     resources:drawFieldMoveCutIn(
       cutIn,
       self.runtime.viewport.referenceFrame,
-      self.runtime.fieldPixelScale:resolvedScale()
+      self.runtime.fieldPixelScale:resolvedScale(),
+      self.runtime.viewport.worldViewport
     )
   end
   local landing = cue and cue:landingPresentation() or nil

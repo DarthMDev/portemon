@@ -389,6 +389,9 @@ local function baseOptions(overrides)
     return nil
   end
   player.playOutWallBump = player.playOutWallBump or function() end
+  player.advanceTickMotion = player.advanceTickMotion or function()
+    return false
+  end
   player.isForcedMoving = player.isForcedMoving or function()
     return false
   end
@@ -1844,6 +1847,7 @@ local MetatileBehavior = require("libs.hgss.src.world.MetatileBehavior")
 local DOOR = MetatileBehavior.BEHAVIOR.DOOR
 local ENTRANCE_SOUTH = MetatileBehavior.BEHAVIOR.WARP_ENTRANCE_SOUTH
 local ENTRANCE_NORTH = MetatileBehavior.BEHAVIOR.WARP_ENTRANCE_NORTH
+local WARP_EAST = MetatileBehavior.BEHAVIOR.WARP_EAST
 
 function T.door_warp_starts_before_player_collision()
   local session, _, starts, warp = warpSession({
@@ -2040,6 +2044,52 @@ function T.entrance_south_warp_does_not_start_without_its_facing_direction()
   })
   session:updateFixed({ heldDirection = "north" })
   Assert.equal(#starts, 0)
+end
+
+function T.standing_directional_warp_outranks_a_zone_seam()
+  -- Violet's east gate: the player stands on the walkable WARP_EAST door
+  -- tile pressing east while the tile ahead belongs to Route 31's zone.
+  -- The explicit warp owns a press its trigger admits: the facing-trigger
+  -- path never steps, so the boundary can never complete a crossing for
+  -- it and must not veto the warp.
+  local session, _, starts, warp = warpSession({
+    fieldX = 4,
+    fieldZ = 13,
+    warpX = 4,
+    warpZ = 13,
+    tiles = { ["4:13"] = { behavior = WARP_EAST } },
+  })
+  session.navigationBoundary = {
+    crossesLogicalZone = function()
+      return true
+    end,
+  }
+  session:updateFixed({ heldDirection = "east", pressedDirection = "east" })
+  Assert.equal(#starts, 1, "a standing warp fires across a reported zone seam")
+  Assert.equal(starts[1].warp, warp)
+  Assert.equal(starts[1].facing, "east")
+end
+
+function T.facing_door_warp_outranks_a_zone_seam()
+  -- The same ownership for the facing shape: a blocked DOOR tile across a
+  -- reported seam can never be stepped onto, so the boundary owns no
+  -- crossing there and the door warp must fire.
+  local session, _, starts, warp = warpSession({
+    fieldX = 4,
+    fieldZ = 13,
+    warpX = 4,
+    warpZ = 14,
+    tiles = { ["4:14"] = { behavior = DOOR, blocked = true } },
+  })
+  session.navigationBoundary = {
+    crossesLogicalZone = function()
+      return true
+    end,
+  }
+  session:updateFixed({ heldDirection = "south", pressedDirection = "south" })
+  Assert.equal(#starts, 1, "a facing door fires across a reported zone seam")
+  Assert.equal(starts[1].warp, warp)
+  Assert.equal(starts[1].facing, "south")
 end
 
 function T.arrival_suppression_prevents_immediate_standing_bounce()
@@ -5091,6 +5141,42 @@ function T.held_ticks_play_a_wall_bump_out_and_object_talk_stops_it()
   Assert.equal(talker.motion, "turning", "the stopped avatar turns before it walks")
 end
 
+-- The fixed field update owns "tick"-advancement scripted motion
+-- (field-move traversal): while a script lock holds player input, the
+-- session still progresses the traversal one tick per suppressed tick and
+-- never runs ordinary player updates.
+function T.suppressed_ticks_advance_session_owned_traversal_motion()
+  local session, player = movementSession({
+    scriptScheduler = {
+      step = function() end,
+      playerInputOwned = function()
+        return true
+      end,
+      foregroundEnvironmentId = function()
+        return nil
+      end,
+      foregroundTrigger = function()
+        return nil
+      end,
+    },
+  })
+  local updates = 0
+  local realUpdate = player.updateFixed
+  player.updateFixed = function(self, input, run)
+    updates = updates + 1
+    return realUpdate(self, input, run)
+  end
+  player:beginScriptedAction({ action = "traverse", direction = "south", speed = "normal", mode = "walking" }, "tick")
+  Assert.isTrue(player:isScriptedMoving())
+  for _ = 1, FieldPlayerModule.WALK_STEP_TICKS do
+    session:updateFixed({})
+  end
+  Assert.equal(updates, 0, "suppressed ticks never run ordinary player updates")
+  Assert.isFalse(player:isScriptedMoving(), "session-owned traversal settles on suppressed ticks")
+  Assert.equal(player.fieldX, 0)
+  Assert.equal(player.fieldZ, 5)
+end
+
 local function completeWalkWithBoundaryInput(session, direction)
   session:updateFixed({ heldDirection = "east", pressedDirection = "east" })
   for _ = 1, 6 do
@@ -5463,6 +5549,9 @@ function T.supplied_avatar_state_advances_once_per_fixed_tick_in_every_branch()
       facing = "south",
       motion = "walking",
       updateFixed = function()
+        return false
+      end,
+      advanceTickMotion = function()
         return false
       end,
       collapseRenderInterpolation = function() end,

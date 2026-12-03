@@ -185,11 +185,8 @@ local function view(mode)
       { combatant = 1, side = 1, hp = 52, maxHp = 52, visible = true, name = "LEAD", level = 20, shakeDx = 0 },
       { combatant = 3, side = 2, hp = 57, maxHp = 57, visible = true, name = "FOE", level = 20, shakeDx = 0 },
     },
-    partyRoster = {
-      { slot = 0, hp = 52, maxHp = 52 },
-      { slot = 1, hp = 21, maxHp = 21 },
-    },
-    foeCount = 1,
+    ownBalls = { 1, 1, 0, 0, 0, 0 },
+    foeBalls = { 1, 0, 0, 0, 0, 0 },
     arrowFrame = 0,
     childIntent = nil,
     commands = {
@@ -274,23 +271,77 @@ function T.command_anchors_map_gaps_and_outside_do_not()
   )
 end
 
-function T.learn_confirmation_uses_the_native_two_option_scope_and_hit_regions()
+-- Resolution narration owns the same dialogue tap as the menu-owned
+-- narration: while the timeline plays (awaiting_resolution or intro),
+-- a tap on the interaction pane acknowledges the shown message or stat
+-- window, so touch-only players advance level-up pages without a
+-- gamepad confirm.
+function T.resolution_narration_answers_dialogue_taps()
+  local session = ApplicationPresentation.new(BattleScreenInterface.defaults(), nil)
+  for _, mode in ipairs({ "awaiting_resolution", "intro" }) do
+    local snapshot = view(mode)
+    snapshot.message = "A wild test."
+    snapshot.selection = nil
+    local plan = session:resolve(dualMeasurement(), snapshot)
+    local down =
+      plan.mapInput({ type = "pointer_down", pointerId = "touch:0", x = 128, y = 96 }, snapshot, plan)
+    Assert.notNil(down, "the " .. mode .. " surface answers taps while narration plays")
+    Assert.equal(down.type, "battle_press", "the " .. mode .. " tap arms through the battle press")
+    Assert.equal(down.control.scope, mode, "the " .. mode .. " tap carries its own mode scope")
+    Assert.equal(down.control.id, "dialogue", "the " .. mode .. " tap arms the dialogue")
+    local up = plan.mapInput({ type = "pointer_up", pointerId = "touch:0", x = 128, y = 96 }, snapshot, plan)
+    Assert.notNil(up, "the " .. mode .. " tap completes")
+    Assert.equal(up.type, "battle_activate", "the " .. mode .. " tap completes through the battle release")
+    Assert.equal(up.control.scope, mode, "the " .. mode .. " release keeps its mode scope")
+    Assert.equal(up.control.id, "dialogue", "the " .. mode .. " release acknowledges the dialogue")
+    local statsSnapshot = view(mode)
+    statsSnapshot.message = ""
+    statsSnapshot.levelUpStats = { level = 5 }
+    statsSnapshot.selection = nil
+    local statsPlan = session:resolve(dualMeasurement(), statsSnapshot)
+    Assert.notNil(
+      statsPlan.mapInput({ type = "pointer_down", pointerId = "touch:0", x = 128, y = 96 }, statsSnapshot, statsPlan),
+      "the " .. mode .. " stat window answers taps without narration text"
+    )
+    local quietSnapshot = view(mode)
+    quietSnapshot.message = ""
+    quietSnapshot.selection = nil
+    local quietPlan = session:resolve(dualMeasurement(), quietSnapshot)
+    Assert.isNil(
+      quietPlan.mapInput({ type = "pointer_down", pointerId = "touch:0", x = 128, y = 96 }, quietSnapshot, quietPlan),
+      "the settled " .. mode .. " surface claims no tap"
+    )
+  end
+end
+
+-- Retail learn/forget pages own their transcribed hitbox regions:
+-- taps resolve through the page regions with child activation
+-- semantics instead of an invented confirmation menu.
+function T.learn_pages_use_wrapper_regions_with_child_scope()
   local session = ApplicationPresentation.new(BattleScreenInterface.defaults(), nil)
   local childView = view("child")
   childView.childView = {
     kind = "learn",
     interactive = true,
-    confirmation = { kind = "replace", slot = 0 },
-    rows = { { id = "learn:0", label = "TACKLE" } },
+    partyPage = "learn_move",
+    pageRegions = {
+      { id = "learn:0", x = 0, y = 48, w = 127, h = 47 },
+      { id = "learn:1", x = 128, y = 48, w = 127, h = 47 },
+      { id = "back", x = 216, y = 152, w = 39, h = 39 },
+    },
   }
   local plan = session:resolve(dualMeasurement(), childView)
-  Assert.equal(plan.content.layout, "two-option", "a staged learning confirmation selects its source menu")
-  local top = plan.mapInput({ type = "pointer_down", pointerId = "learn-confirm", x = 8, y = 40 }, childView, plan)
-  Assert.equal(top.type, "child_press", "the top source option retains child activation semantics")
-  Assert.equal(top.control.id, "confirm", "the top Forget/Yes option confirms the staged learning action")
-  local bottom = plan.mapInput({ type = "pointer_down", pointerId = "learn-back", x = 8, y = 112 }, childView, plan)
-  Assert.equal(bottom.type, "child_press", "the bottom source option retains child activation semantics")
-  Assert.equal(bottom.control.id, "back", "the bottom Keep/No option returns to the learning list")
+  local row = plan.mapInput({ type = "pointer_down", pointerId = "learn-row", x = 64, y = 71 }, childView, plan)
+  Assert.equal(row.type, "child_press", "the held row retains child activation semantics")
+  Assert.equal(row.control.id, "learn:0", "the held row names its stable learn identity")
+  Assert.equal(row.control.scope, "child", "the held row answers the child scope")
+  local back = plan.mapInput({ type = "pointer_down", pointerId = "learn-back", x = 230, y = 170 }, childView, plan)
+  Assert.equal(back.type, "child_press", "the cancel region retains child activation semantics")
+  Assert.equal(back.control.id, "back", "the cancel region names Back")
+  Assert.isNil(
+    plan.mapInput({ type = "pointer_down", pointerId = "learn-gutter", x = 200, y = 100 }, childView, plan),
+    "the gutter between the regions claims nothing"
+  )
 end
 
 -- The held Shift and wild replacement offers answer through the source

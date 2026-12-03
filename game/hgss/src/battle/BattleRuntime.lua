@@ -57,6 +57,8 @@ local HgssOpponentControllers = require("libs.hgss.src.battle.HgssOpponentContro
 local PhoneRewards = require("game.hgss.src.pokegear.PhoneRewards")
 local PlayerData = require("libs.hgss.src.save.PlayerData")
 
+---@alias BattleRuntimeSpeciesFacts table<integer, table<string, unknown>>
+
 ---@class BattlePresentationPort
 ---@field enter fun(plan: table<string, unknown>): boolean
 ---@field present fun(packet: table<string, unknown>)
@@ -1137,9 +1139,9 @@ end
 -- of guessing; battles without a fact source carry no facts and fail
 -- explicitly on their first offending execution.
 ---@param speciesForms table<integer, { species: string, form: integer }> sorted distinct referenced species forms collected once per session build
----@return table<string, SpeciesFormFacts> static species facts by species and form
+---@return table<string, BattleRuntimeSpeciesFacts> static species facts by species and form
 function BattleRuntime:_sessionSpeciesFacts(speciesForms)
-  local facts = {} ---@type table<string, SpeciesFormFacts>
+  local facts = {} ---@type table<string, BattleRuntimeSpeciesFacts>
   local catalog = self:_factCatalog()
   if catalog == nil then
     return facts
@@ -1186,6 +1188,36 @@ function BattleRuntime:_sessionSpeciesFacts(speciesForms)
     if type(speciesRecord.weight) == "number" then
       weightHg = speciesRecord.weight
     end
+    -- Species ability slots travel for imperfect-information guessing
+    -- (GetMonBaseStat BASE_ABILITY_1/2): the AI guesses an unrevealed
+    -- opponent ability from this pair with a native coin, never from
+    -- live state. Records without abilities fail loudly instead of
+    -- guessing a zeroed pair.
+    local formAbilities = formRecord.abilities
+    assert(
+      type(formAbilities) == "table" and #formAbilities >= 1 and #formAbilities <= 2,
+      "species forms carry their ability slots"
+    )
+    local abilities = {} ---@type string[]
+    for _, key in
+      ipairs(formAbilities --[[@as string[] ]])
+    do
+      assert(type(key) == "string" and key ~= "", "species abilities name their semantic key")
+      abilities[#abilities + 1] = key
+    end
+    -- Raw native ability slots for the AI imperfect-information guess:
+    -- the compiled form carries both native slots with NONE for zero,
+    -- preserving identical nonzero pairs the encounter-normalized list
+    -- above collapses.
+    local rawSlots = formRecord.abilitySlots
+    assert(type(rawSlots) == "table" and #rawSlots == 2, "species forms carry both native ability slots")
+    local abilitySlots = {} ---@type string[]
+    for _, key in
+      ipairs(rawSlots --[[@as string[] ]])
+    do
+      assert(type(key) == "string" and key ~= "", "species ability slots name their semantic key")
+      abilitySlots[#abilitySlots + 1] = key
+    end
     local bucket = facts[entry.species]
     if bucket == nil then
       bucket = {}
@@ -1196,6 +1228,8 @@ function BattleRuntime:_sessionSpeciesFacts(speciesForms)
       catchRate = speciesRecord.catchRate,
       growthCurve = copyValue(curveByKey(source, curveKey --[[@as string]])),
       types = types,
+      abilities = abilities,
+      abilitySlots = abilitySlots,
       levelUpMoves = copyValue(formRecord.levelUpMoves),
       baseExpYield = speciesRecord.baseExpYield,
       evYield = copyValue(speciesRecord.evYield),
@@ -2984,6 +3018,49 @@ function BattleRuntime:_currentRevisions()
   return pins
 end
 
+-- Maps the kernel's evolution eligibility (the source levelUpFlag) to
+-- party slots: the outcome carries combatant identities that gained a
+-- level, and the session snapshot maps each to its party source slot.
+-- Returns nil when no native flag rides the outcome (manual staging
+-- drivers), so the caller falls back to its prebattle comparison.
+-- An empty flag maps to an empty slot set, never to the fallback.
+---@param roster table<integer, table<string, unknown>> final party records by source slot
+---@return table<integer, boolean>? eligible party slots, nil without a native flag
+function BattleRuntime:_nativeEvolutionSlots(roster)
+  local outcome = self._outcome
+  if type(outcome) ~= "table" or type(outcome.evolutionEligible) ~= "table" then
+    return nil
+  end
+  local eligible = outcome.evolutionEligible --[[@as table<integer, unknown>]]
+  local slots = {} ---@type table<integer, boolean>
+  local session = self._session
+  if type(session) ~= "table" or type(session.capture) ~= "function" then
+    return slots
+  end
+  local okSnapshot, snapshot = pcall(function()
+    return session:capture()
+  end)
+  if not okSnapshot or type(snapshot) ~= "table" or type(snapshot.combatants) ~= "table" then
+    return slots
+  end
+  local combatants = snapshot.combatants --[[@as table<integer, table<string, unknown>>]]
+  for _, combatantId in ipairs(eligible) do
+    if type(combatantId) == "number" then
+      local combatant = combatants[combatantId]
+      if type(combatant) == "table" then
+        local source = combatant.source --[[@as table<string, unknown>?]]
+        if type(source) == "table" and source.kind == "party" and type(source.slot) == "number" then
+          local slot0 = source.slot --[[@as integer]] - 1
+          if roster[slot0] ~= nil then
+            slots[slot0] = true
+          end
+        end
+      end
+    end
+  end
+  return slots
+end
+
 -- Probes one leveled slot through the staged domain flow: the first
 -- matching source rule queues exactly one evolution completion carrying
 -- the frozen launch clock, the final party, and the inventory snapshot.
@@ -3028,18 +3105,31 @@ function BattleRuntime:_queueEvolution(slot, live, roster, count, inventory, cat
 end
 
 -- Queues one evolution completion per actually leveled source party
--- slot in party order behind any capture naming completions. Only
--- slots of the same species whose experience and derived level both
--- rose in this particular battle enter eligibility; every other slot —
--- including already-eligible members that gained nothing — never opens
--- any UI. Wins, captures, and flights all queue: retail checks
--- evolution after PLAYER_FLED as well as victories and captures, so the
--- fled word joins the gate beside wins and captures. Without a frozen
--- launch context, a party derivation seam, or a fact catalog the queue
--- stays empty instead of guessing.
+-- slot in party order behind any capture naming completions. Retail
+-- (tmp/pokeheartgold/src/battle/battle_system.c
+-- BattleSystem_CheckEvolution) gates on the win flag (WIN, MON_CAUGHT,
+-- PLAYER_FLED only) and on the battle's own level-up flag
+-- (ctx->levelUpMons, set once per leveled slot in the GET_EXP path):
+-- every other slot — including already-eligible members that gained
+-- nothing, Rare Candy levels that never set the flag, and foe flights
+-- — never opens any UI. The kernel's evolutionEligible carries that
+-- native flag as combatant identities; the session snapshot maps them
+-- to party slots. Without a native flag behind the outcome (manual
+-- staging drivers) the queue falls back to the prebattle level
+-- comparison. Without a frozen launch context, a party derivation
+-- seam, or a fact catalog the queue stays empty instead of guessing.
 function BattleRuntime:_buildEvolutions()
   if self._result ~= "win" and self._result ~= "capture" and self._result ~= "flee" then
     return
+  end
+  -- Retail evolves after PLAYER_FLED, never after FOE_FLED. A missing
+  -- fled side (manual staging drivers without a kernel outcome) keeps
+  -- the historical fled gate instead of guessing.
+  if self._result == "flee" then
+    local fledSide = self._outcome ~= nil and self._outcome.fledSide or nil
+    if fledSide ~= nil and fledSide ~= "player" then
+      return
+    end
   end
   local party = self._party --[[@as BattlePartyOwner?]]
   if party == nil or self._evolutionContext == nil then
@@ -3078,6 +3168,27 @@ function BattleRuntime:_buildEvolutions()
     end
   end
   local inventory = self:_bagSnapshot()
+  -- The kernel's evolutionEligible is the source levelUpFlag: when the
+  -- outcome carries it, only its mapped party slots may queue. A missing
+  -- flag (manual staging drivers without a kernel outcome) falls back to
+  -- the prebattle level comparison below.
+  local nativeSlots = self:_nativeEvolutionSlots(roster)
+  if nativeSlots ~= nil then
+    local queued = 0
+    for slot = 0, count - 1 do
+      if nativeSlots[slot] == true then
+        local live = roster[slot]
+        if live ~= nil then
+          self:_queueEvolution(slot, live, roster, count, inventory, catalog)
+          queued = queued + 1
+        end
+      end
+    end
+    if queued > 0 then
+      self._evolutionPins = self:_currentRevisions()
+    end
+    return
+  end
   local queued = 0
   for slot = 0, count - 1 do
     local live = roster[slot]

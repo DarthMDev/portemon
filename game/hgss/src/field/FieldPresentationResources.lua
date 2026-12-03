@@ -361,8 +361,14 @@ local function buildPresenters(owner)
       mainId, subId = "interaction", "hero"
     elseif inputKey == "party" then
       mainId, subId = "content", "detail"
-    elseif inputKey == "summary" or inputKey == "evolution" then
+    elseif inputKey == "summary" then
       mainId, subId = "main", "sub"
+      summaryExit = true
+    elseif inputKey == "evolution" then
+      -- The menu-opened evolution scene presents one single-screen body
+      -- pane like the start menu, never the dual main/sub pair, so its
+      -- transitions dim that one pane.
+      mainId, subId = "content", nil
       summaryExit = true
     elseif inputKey == "apricorn-box" then
       mainId, subId = "lower", "upper"
@@ -650,10 +656,18 @@ function FieldPresentationResources.new(runtime)
       graphics = assert(love and love.graphics, "the area preview needs its graphics namespace"),
       imageFor = previewImageFor,
     })
+    -- Battle roles reuse the three pooled field fonts by effective font
+    -- identity instead of constructing duplicate renderers: narration is
+    -- font 1, menu is font 4, HUD is font 0. The pooled renderers hold no
+    -- mutable draw state (glyph colors ride the prepared token stream and
+    -- palette paths set uniforms per draw), so aliasing whole instances is
+    -- safe; disposal stays with the three owners below and only clears
+    -- this table.
     self.battleTextRenderers = {}
-    self.battleTextRenderers.narration = FieldTextRenderer.new({ cacheFs = runtime.cacheFs, fontId = 1 })
-    self.battleTextRenderers.menu = FieldTextRenderer.new({ cacheFs = runtime.cacheFs, fontId = 4 })
-    self.battleTextRenderers.hud = FieldTextRenderer.new({ cacheFs = runtime.cacheFs, fontId = 0 })
+    self.battleTextRenderers.narration =
+      assert(self.pcMessageTextRenderer, "battle narration borrows the pooled font-1 renderer")
+    self.battleTextRenderers.menu = assert(self.labelTextRenderer, "battle menu borrows the pooled font-4 renderer")
+    self.battleTextRenderers.hud = assert(textRenderer, "battle HUD borrows the pooled font-0 renderer")
     -- The phone contact list prints its names with source font 4 while
     -- classes keep font 0: it borrows the battle menu renderer by
     -- reference instead of owning a second font-4 renderer.
@@ -1006,9 +1020,10 @@ function FieldPresentationResources.new(runtime)
       runtime.legendEventScene:setDepartureFactory(function(definition, positions)
         return legendRenderer:newLanceDeparture(definition, positions)
       end)
-      if montageDefinition ~= nil then
-        runtime.legendEventScene:setMontage(legendRenderer:newMontage(montageDefinition))
-      end
+      -- The Arceus montage stays unrealized here: StoryEffectRenderer holds
+      -- the stored definition and realizes its layers and sprite on the
+      -- first cinematic draw, so a bedroom that never runs the montage
+      -- never materializes its images.
     end
     if mechanismRenderer ~= nil and runtime.rocketHideoutEffects ~= nil then
       self.gymMechanismRenderer = self.gymMechanismRenderer or mechanismRenderer
@@ -1018,10 +1033,11 @@ function FieldPresentationResources.new(runtime)
       end
       runtime.rocketHideoutEffects:setModelFactory(next(trapDefinitions) ~= nil and { trap = newTrapModel } or nil)
       if alarmOverlayDefinition ~= nil then
-        -- The alarm's overlay is an already-prepared screen image: claiming it
-        -- only marks the pulse as presented.
+        -- The alarm's overlay realizes on first admission: claiming it
+        -- prepares the tilemap image when the hideout effect starts, never
+        -- at field entry.
         runtime.rocketHideoutEffects:setOverlayFactory(function()
-          return rocketRenderer.overlay
+          return rocketRenderer:ensureAlarmOverlay()
         end)
       end
     end
@@ -2482,11 +2498,34 @@ function FieldPresentationResources:updateFieldMoveEffects(cue)
   end
 end
 
+-- Demands the selected cut-in portrait page at foreground urgency. A cold
+-- page (shortly after boot, before the party prefetch stages it) waits for a
+-- later update, as does a missing demand host that cannot enroll anything
+-- yet; a terminal worker failure names its page.
+---@param derivedAssets table<string, function>? semantic derived-asset host
+---@param pageId integer selected portrait page identity
+---@return boolean ready true once the page is staged for the read below
+local function demandCutInPortraitPage(derivedAssets, pageId)
+  local request = type(derivedAssets) == "table" and derivedAssets.requestMonPortraitPage or nil
+  if type(request) ~= "function" then
+    return false
+  end
+  local ready, failure = request(pageId, "required")
+  if failure ~= nil then
+    error("field-move cut-in portrait demand failed for page " .. tostring(pageId) .. ": " .. tostring(failure), 0)
+  end
+  return ready == true
+end
+
 -- Admits the banner, selected mon icon, and gendered trainer frames before the
--- source timeline can advance.
+-- source timeline can advance. A cold portrait page holds admission for a
+-- later update instead of reading unstaged bytes: the cue timeline waits for
+-- its receipt, so the cut-in simply starts once the demanded page is staged.
+-- A terminal portrait demand failure names its page.
 ---@param status table<string, unknown>?
----@return integer? requestId resource receipt bound to the admitted cut-in
-function FieldPresentationResources:prepareFieldMoveCutIn(status)
+---@param derivedAssets table<string, function>? semantic derived-asset host demanding the portrait page
+---@return integer? requestId resource receipt bound to the admitted cut-in, nil while the portrait page is still compiling
+function FieldPresentationResources:prepareFieldMoveCutIn(status, derivedAssets)
   if status == nil then
     return nil
   end
@@ -2564,6 +2603,9 @@ function FieldPresentationResources:prepareFieldMoveCutIn(status)
   local selector = assert(mon.portraitSelector, "cut-in mon identity carries its resolved portrait selector")
   local portrait = assert(self._fieldMovePortraitManifest.entries[selector], "selected mon has a front portrait")
   local pageId = assert(portrait.pageId, "selected mon portrait carries its page")
+  if not demandCutInPortraitPage(derivedAssets, pageId) then
+    return nil
+  end
   local page = assert(self._fieldMovePortraitManifest.pages[pageId])
   local frame = assert(portrait.frames[1], "selected mon portrait carries its opening frame")
   local graphics = assert(love and love.graphics, "field-move portrait admission requires love.graphics")
@@ -2609,11 +2651,17 @@ function FieldPresentationResources:prepareFlySpriteImages(status)
 end
 
 -- Draws the source banner, selected mon and trainer in their window planes;
--- Fly objects leave the window after takeoff begins.
+-- Fly objects leave the window after takeoff begins. The banner background
+-- and its scroll layers fill the whole live screen (the background repeats
+-- horizontally at the banner's native period, like the battle transition
+-- backdrop), while the mon, trainer, and flyer stay centered in the central
+-- 4:3 reference frame. fullFrame is the live screen rectangle and defaults
+-- to the reference frame, which keeps native-size tests pixel-identical.
 ---@param status table<string, unknown>?
 ---@param referenceFrame LayoutGeometry.Rect canonical MAIN field screen
 ---@param fieldScale integer resolved field pixel scale
-function FieldPresentationResources:drawFieldMoveCutIn(status, referenceFrame, fieldScale)
+---@param fullFrame LayoutGeometry.Rect? live screen rectangle behind the fill
+function FieldPresentationResources:drawFieldMoveCutIn(status, referenceFrame, fieldScale, fullFrame)
   if status == nil then
     return
   end
@@ -2630,21 +2678,36 @@ function FieldPresentationResources:drawFieldMoveCutIn(status, referenceFrame, f
   local placement = FieldPresentationResources.mainDisplayPlacement(referenceFrame, fieldScale)
   local frame = placement.frame
   local scale = placement.scale
-  local x = frame.x + status.left * scale
-  local y = frame.y + status.top * scale
-  local width = math.max(1, (256 - status.left) * scale)
+  local full = fullFrame or referenceFrame
+  local fullX = assert(full.x, "the cut-in fill needs its screen origin")
+  local fullWidth = assert(full.width, "the cut-in fill needs its screen width")
+  -- The authored banner is 256x192 source pixels. On hosts whose central
+  -- frame shows more (integer scale in a taller/wider window), center that
+  -- authored area inside the frame so source x 0..256 maps to the middle of
+  -- the live screen; the repeats then cover the side bars while the mon,
+  -- trainer, and scroll pattern stay registered with the narrow render.
+  local originX = frame.x + math.floor((frame.width - 256 * scale) / 2 + 0.5)
+  local originY = frame.y + math.floor((frame.height - 192 * scale) / 2 + 0.5)
+  local y = originY + status.top * scale
   local height = math.max(1, (status.bottom - status.top) * scale)
+  -- The horizontal window opening stays a source-geometry concern; the
+  -- presented band always spans the live screen so wide layouts never show
+  -- the frozen field beside the banner.
+  local bannerX, bannerWidth = fullX, math.max(1, fullWidth)
   local graphics = love.graphics
   graphics.push("all")
   local ok, err = pcall(function()
     graphics.setColor(1, 1, 1, 1)
+    -- One banner tile per 256 source pixels, anchored so the central copy
+    -- lands exactly on the authored 256-wide area; neighbors repeat outward
+    -- to cover the live screen on wide layouts.
     local function drawFlyImage(record, localX, localY, spriteScale, rotationDegrees)
       local path = assert(record.path, "Fly sprite frames carry generated texture paths")
       local sprite = assert(self._flyCutInImages[path], "Fly sprite images are prepared before draw")
       graphics.draw(
         sprite,
-        frame.x + (localX + record.offsetX) * scale,
-        frame.y + (localY + record.offsetY) * scale,
+        originX + (localX + record.offsetX) * scale,
+        originY + (localY + record.offsetY) * scale,
         math.rad(rotationDegrees or 0),
         scale * (spriteScale or 1),
         scale * (spriteScale or 1),
@@ -2655,7 +2718,11 @@ function FieldPresentationResources:drawFieldMoveCutIn(status, referenceFrame, f
     local function drawScrollLayer(layer)
       local manifest = assert(self._fieldMoveCutInManifest, "cut-in scroll manifest is admitted before draw")
       local tick = assert(status.scrollTick, "cut-in scroll presentation carries its fixed source tick")
-      graphics.setScissor(x, y, width, height)
+      graphics.setScissor(bannerX, y, bannerWidth, height)
+      -- The scrolled strip repeats every 256 source pixels; copy it across
+      -- the live screen so the side bars scroll with the central window.
+      local bandLeft = (bannerX - originX) / scale
+      local bandRight = bandLeft + bannerWidth / scale
       for _, scrollSprite in ipairs(manifest.scrollSprites) do
         if scrollSprite.layer == layer then
           local localY = scrollSprite.y
@@ -2676,12 +2743,15 @@ function FieldPresentationResources:drawFieldMoveCutIn(status, referenceFrame, f
             local spriteFrame = scrollSprite.frames[frameIndex]
             local sprite =
               assert(self._flyCutInImages[spriteFrame.image], "cut-in scroll images are prepared before draw")
-            for copy = 0, 1 do
-              local localX = (scrollSprite.x + scrollSprite.speed * tick + copy * 256) % 512
+            local baseX = scrollSprite.x + scrollSprite.speed * tick
+            local firstCopy = math.floor((bandLeft - baseX) / 256) - 1
+            local lastCopy = math.ceil((bandRight - baseX) / 256) + 1
+            for copy = firstCopy, lastCopy do
+              local localX = baseX + copy * 256
               graphics.draw(
                 sprite,
-                frame.x + (localX + spriteFrame.offsetX) * scale,
-                frame.y + (localY + spriteFrame.offsetY) * scale,
+                originX + (localX + spriteFrame.offsetX) * scale,
+                originY + (localY + spriteFrame.offsetY) * scale,
                 0,
                 scale,
                 scale
@@ -2693,11 +2763,40 @@ function FieldPresentationResources:drawFieldMoveCutIn(status, referenceFrame, f
     end
     local function animationFrame(sequence, tick)
       local frames = assert(sequence.frames, "cut-in sprite animation carries its frames")
+      -- Source NNS G2D playback: forward plays once and holds its final
+      -- frame (the retail raise-the-ball sequence 6), forward_loop wraps to
+      -- the recorded loop start. A bare modulo would replay a held pose.
+      local playMode = sequence.playMode or "forward_loop"
+      assert(
+        playMode == "forward" or playMode == "forward_loop",
+        "cut-in sprite animation play mode is unsupported: " .. tostring(playMode)
+      )
+      local loopStart = (sequence.loopStartFrameIdx or 0) + 1
+      assert(loopStart >= 1 and loopStart <= #frames, "cut-in sprite animation loop start is outside its frames")
       local duration = 0
       for _, spriteFrame in ipairs(frames) do
         duration = duration + spriteFrame.duration
       end
-      local frameTick = duration == 0 and 0 or tick % duration
+      if duration == 0 then
+        return assert(frames[#frames], "cut-in sprite animation has at least one frame")
+      end
+      local frameTick = tick
+      if playMode == "forward" then
+        frameTick = math.min(tick, duration - 1)
+      else
+        local prefix = 0
+        for index = 1, loopStart - 1 do
+          prefix = prefix + frames[index].duration
+        end
+        local loopDuration = duration - prefix
+        if tick >= duration then
+          if loopDuration > 0 then
+            frameTick = prefix + (tick - prefix) % loopDuration
+          else
+            frameTick = tick % duration
+          end
+        end
+      end
       for _, spriteFrame in ipairs(frames) do
         if frameTick < spriteFrame.duration then
           return spriteFrame
@@ -2707,9 +2806,19 @@ function FieldPresentationResources:drawFieldMoveCutIn(status, referenceFrame, f
       return assert(frames[#frames], "cut-in sprite animation has at least one frame")
     end
     if status.variant ~= "fly_with_follower" then
-      graphics.setScissor(x, y, width, height)
-      graphics.draw(assert(image), frame.x, frame.y, 0, scale, scale)
+      graphics.setScissor(bannerX, y, bannerWidth, height)
+      local tileWidth = 256 * scale
+      local firstTile = math.floor((bannerX - originX) / tileWidth)
+      local lastTile = math.ceil((bannerX + bannerWidth - originX) / tileWidth) - 1
+      for tile = firstTile, lastTile do
+        graphics.draw(assert(image), originX + tile * tileWidth, originY, 0, scale, scale)
+      end
       drawScrollLayer("rear")
+      -- The banner band spans the live screen, but the trainer and mon
+      -- stay bound to the central 256x192 area like the source screen:
+      -- without this the 296px slide-in start and the exit run sit out in
+      -- the widescreen side bars instead of off-screen.
+      graphics.setScissor(originX, y, 256 * scale, height)
       if status.flyObjectsOutsideWindow ~= true and status.phase ~= "open_width" and status.phase ~= "open_height" then
         local gender = assert(status.playerGender, "the field cut-in trainer uses the player profile gender")
         local trainer = assert(self._flyCutInAssets.trainers[gender], "cut-in assets carry both trainer genders")
@@ -2719,8 +2828,8 @@ function FieldPresentationResources:drawFieldMoveCutIn(status, referenceFrame, f
       graphics.draw(
         assert(portraitReceipt).image,
         assert(portraitReceipt).quad,
-        frame.x + (status.monX - assert(portraitReceipt).width / 2) * scale,
-        frame.y + (96 - assert(portraitReceipt).height / 2) * scale,
+        originX + (status.monX - assert(portraitReceipt).width / 2) * scale,
+        originY + (96 - assert(portraitReceipt).height / 2) * scale,
         0,
         scale,
         scale
@@ -3055,8 +3164,10 @@ function FieldPresentationResources:dispose()
     self.textRenderer = nil
   end
   if self.battleTextRenderers then
-    for role, renderer in pairs(self.battleTextRenderers) do
-      renderer:release()
+    -- Battle roles borrow the three owned pooled renderers above; releasing
+    -- them here would double-release shared GPU leases. Only clear the
+    -- borrow table and the phone alias.
+    for role in pairs(self.battleTextRenderers) do
       self.battleTextRenderers[role] = nil
     end
     self.battleTextRenderers = nil

@@ -1153,60 +1153,15 @@ end
 -- Appends native particle polygons in source submission order: move
 -- systems, then encounter, then ball. The capture already ran at the
 -- native graphics phase; drawing never advances simulation or RNG.
--- Compiled per-texture alpha usage rides each primitive into the shared
--- Gx classification so transparent texels discard instead of writing
--- depth on the opaque path; textures without compiled usage keep the
--- picture blanket, which already discards alpha-zero corners.
+-- Collection rides the shared SplParticleDraw producer so the battle
+-- compositor and the evolution pane classify identical primitives.
 ---@param view table<string, unknown> internal semantic snapshot under drawing
 ---@param out table<integer, table<string, unknown>> caller-owned ordered primitive array
 local function collectParticlePrimitives(view, out)
   for _, key in ipairs({ "moveParticleSystems", "encounterParticleSystems", "ballParticleSystems" }) do
     local systems = view[key] --[[@as table<integer, table<string, unknown>>?]]
     if systems ~= nil then
-      for _, system in ipairs(systems) do
-        local simulation = system.simulation --[[@as table<string, unknown>?]]
-        local textures = system.textures --[[@as table<integer, table<string, unknown>>?]]
-        if simulation ~= nil and textures ~= nil then
-          local usageByTexture = system.textureAlphaUsage --[[@as table<integer, table<string, unknown>>?]]
-          local usageByMaterial = nil
-          if type(usageByTexture) == "table" then
-            usageByMaterial = {}
-            for texNo, usage in pairs(usageByTexture) do
-              local handle = textures[texNo]
-              if handle ~= nil then
-                usageByMaterial[handle] = usage
-              end
-            end
-          end
-          ---@param runtime table<string, unknown>
-          ---@param particle table<string, unknown>
-          ---@param child table<string, unknown>?
-          ---@return table<string, unknown> staged particle texture
-          local function resolveTexture(runtime, particle, child)
-            local _ = runtime
-            local texNo = child ~= nil and child.texNo or particle.texNo
-            return assert(textures[texNo], "particle texture is staged")
-          end
-          local first = #out + 1
-          SplParticleDraw.appendPrimitives(simulation, nil, resolveTexture, out)
-          for index = first, #out do
-            local primitive = out[index]
-            if usageByMaterial == nil then
-              -- Systems without a compiled usage table (legacy synthetic
-              -- rigs) keep the picture blanket, which already discards
-              -- alpha-zero corners instead of writing depth on the
-              -- opaque path.
-              primitive.alphaUsage = { hasZero = true, hasOpaque = true }
-            else
-              -- Staged textures carry their exact decoder coverage flags:
-              -- a missing entry fails loudly instead of hardening
-              -- translucent texels into the cutout/opaque classification.
-              primitive.alphaUsage =
-                assert(usageByMaterial[primitive.material], "particle texture is staged with its alpha usage")
-            end
-          end
-        end
-      end
+      SplParticleDraw.collectSystemsPrimitives(systems, out)
     end
   end
 end
@@ -3278,13 +3233,13 @@ local function drawControls(resources, view, layout, regions)
         label("menu", menuText.cancel, CANCEL_ANCHOR, true, offsetY, sourcePalette(view, "menu", 2, 10, 11, 12))
       elseif
         layout == "two-option"
-        and (view.mode == "shift" or view.mode == "use-next" or (view.mode == "outcome" and view.completionQuestion == true))
+        and (view.mode == "shift" or view.mode == "use-next" or view.mode == "confirm" or (view.mode == "outcome" and view.completionQuestion == true))
         and (id == "confirm" or id == "back")
         and type(view.twoOption) == "table"
       then
-        -- The held Shift and use-next offers name their Yes/No answers
-        -- through the source two-option planes: confirm takes Yes, back
-        -- takes No.
+        -- The held Shift and use-next offers and the learn asking
+        -- questions name their Yes/No answers through the source
+        -- two-option planes: confirm takes Yes, back takes No.
         local options = view.twoOption --[[@as table<string, unknown>]]
         local content = id == "confirm" and options.top or options.bottom
         if type(content) == "string" then
@@ -3350,15 +3305,38 @@ local function drawControls(resources, view, layout, regions)
 end
 
 -- Draws one party gauge cell from its source family and NCER cell.
+-- Retail ball gauge animation selection (battle_input.c
+-- BattleInput_GetBallGaugeAnimSeq): status 0 absent, 1 healthy,
+-- 2 fainted, 3 statused map to animation sequences 0, 1, 3, 2.
+---@param status integer committed ball status under drawing
+---@return integer animation sequence behind the status
+local function gaugeAnimation(status)
+  if status == 1 then
+    return 1
+  elseif status == 2 then
+    return 3
+  elseif status == 3 then
+    return 2
+  end
+  return 0
+end
+
+-- Draws one party gauge cell from its source state animation: each
+-- staged sequence holds its single state cell, exactly like the source
+-- NANR members the producer stages whole.
 ---@param graphics table<string, unknown> injected host graphics
 ---@param image table<string, unknown> staged gauge strip handle under drawing
 ---@param family table<string, unknown> source family carrying cell geometry
 ---@param slotX number slot horizontal origin under drawing
 ---@param slotY number slot vertical origin under drawing
----@param state integer roster visibility state under drawing: 0 absent, 1 present, 2 fainted
-local function drawGaugeCell(graphics, image, family, slotX, slotY, state)
+---@param status integer committed ball status under drawing: 0 absent, 1 healthy, 2 fainted, 3 statused
+local function drawGaugeCell(graphics, image, family, slotX, slotY, status)
+  local animations = assert(family.animations, "a staged party gauge carries its source state animations")
+  local animation = assert(animations[gaugeAnimation(status) + 1], "a staged party gauge animates every roster state") --[[@as table<string, unknown>]]
+  local frames = assert(animation.frames, "a staged party gauge animation carries its source frames") --[[@as table[] ]]
+  local frame = assert(frames[1], "a staged party gauge state holds its single source cell")
   local cells = assert(family.cells, "a staged party gauge carries source NCER cells") --[[@as table[] ]]
-  local cell = assert(cells[state + 1], "a staged party gauge has a source cell for each roster state")
+  local cell = assert(cells[frame.cell + 1], "a staged party gauge has a source cell for each roster state")
   -- Headless descriptors and other pixel-less stand-ins carry no strip
   -- pixels: gauge cells stay missing exactly like an unstaged strip.
   local stripWidth = stripWidthOf(image)
@@ -3370,11 +3348,10 @@ local function drawGaugeCell(graphics, image, family, slotX, slotY, state)
   end
 end
 
--- Draws the party rows from their native source families by roster
--- visibility: the committed battle roster behind the player row, the
--- revealed active-foe count behind the trainer-battle enemy row. Unrevealed foes keep
--- the absent cell, so no unrevealed species ever shows. A missing strip
--- draws nothing, never a substitute.
+-- Draws the party rows from the committed six-ball statuses: the own
+-- party behind the player row, the foe party behind the trainer-battle
+-- enemy row. Absent balls keep the absent cell, so no unrevealed foe
+-- species ever shows. A missing strip draws nothing, never a substitute.
 ---@param resources table<string, unknown> borrowed application collaborators
 ---@param view table<string, unknown> internal semantic snapshot
 local function drawGauges(resources, view)
@@ -3389,22 +3366,18 @@ local function drawGauges(resources, view)
     assert(type(opening.playerTrainerVisible) == "boolean", "opening visibility names the player trainer sprite")
     assert(type(opening.foeTrainerVisible) == "boolean", "opening visibility names the foe trainer sprite")
   end
-  local roster = {}
-  if type(view.partyRoster) == "table" then
-    roster = view.partyRoster --[[@as table[] ]]
+  local ownBalls = {} ---@type table<integer, integer>
+  if type(view.ownBalls) == "table" then
+    ownBalls = view.ownBalls --[[@as table<integer, integer>]]
   end
   local playerGaugeVisible = opening == nil or opening.playerGaugeVisible == true
   local playerArt = playerGaugeVisible and assets:drawable("gauges:player") or nil
   if playerArt ~= nil then
     local playerFamily = assert(families.player, "the battle view carries the player gauge family")
     for index = 0, 5 do
-      local entry = roster[index + 1]
-      local state = 0
-      if entry ~= nil and type(entry.hp) == "number" then
-        state = (
-          entry.hp --[[@as number]]
-          > 0
-        ) and 1 or 2
+      local status = ownBalls[index + 1]
+      if type(status) ~= "number" or status % 1 ~= 0 or status < 0 or status > 3 then
+        status = 0
       end
       drawGaugeCell(
         graphics,
@@ -3412,7 +3385,7 @@ local function drawGauges(resources, view)
         playerFamily,
         GAUGE_PLAYER_X + GAUGE_PLAYER_PITCH * index,
         GAUGE_PLAYER_Y,
-        state
+        status --[[@as integer]]
       )
     end
   end
@@ -3427,11 +3400,14 @@ local function drawGauges(resources, view)
   local enemyArt = assets:drawable("gauges:enemy")
   local enemyFamily = assert(families.enemy, "the battle view carries the opponent gauge family")
   if enemyArt ~= nil then
-    local revealed = (type(view.foeCount) == "number" and view.foeCount or 1) --[[@as integer]]
+    local foeBalls = {} ---@type table<integer, integer>
+    if type(view.foeBalls) == "table" then
+      foeBalls = view.foeBalls --[[@as table<integer, integer>]]
+    end
     for index = 0, 5 do
-      local state = 0
-      if index < revealed then
-        state = 1
+      local status = foeBalls[index + 1]
+      if type(status) ~= "number" or status % 1 ~= 0 or status < 0 or status > 3 then
+        status = 0
       end
       drawGaugeCell(
         graphics,
@@ -3439,7 +3415,7 @@ local function drawGauges(resources, view)
         enemyFamily,
         GAUGE_ENEMY_RIGHT - GAUGE_ENEMY_PITCH * index,
         GAUGE_ENEMY_Y,
-        state
+        status --[[@as integer]]
       )
     end
   end
@@ -3452,7 +3428,6 @@ local CHILD_TITLE = { x = 8, y = 8, maxWidth = 240 }
 local CHILD_ROW_Y0 = 32
 local CHILD_ROW_H = 20
 local CHILD_LABEL_X = 12
-local CHILD_DETAIL_X = 144
 local CHILD_BACK_LABEL = { x = 12, y = 156 }
 local CHILD_NOTICE = { x = 12, y = 172, maxWidth = 232 }
 -- Tabular row columns: the entry name width, the level or quantity
@@ -3460,20 +3435,6 @@ local CHILD_NOTICE = { x = 12, y = 172, maxWidth = 232 }
 -- trade the level column for a wider item name.
 local CHILD_COLUMNS = { nameWidth = 68, subX = 116, detailX = 156, detailWidth = 80 }
 local CHILD_BAG_COLUMNS = { nameWidth = 100, subX = 146, detailX = 180, detailWidth = 56 }
-
----@param text table<string, unknown> borrowed text services
----@param child table<string, unknown> detached child view under drawing
----@param box table<string, unknown> projected learning row under drawing
----@param index integer one-based row number
----@param y number row top under drawing
-local function drawLearnRow(text, child, box, index, y)
-  local marker = (child.focusId == box.id) and "> " or "  "
-  local label = marker .. tostring(index) .. ". " .. tostring(box.label or "")
-  text.drawText(fitLabel(text, label, 128), CHILD_LABEL_X, y + 4)
-  if type(box.detail) == "string" and box.detail ~= "" then
-    text.drawText(fitLabel(text, box.detail, 100), CHILD_DETAIL_X, y + 4)
-  end
-end
 
 -- Tabular rows share one column each for the focused number, the entry
 -- name, its level or quantity, and its health or legality facts, so
@@ -3500,9 +3461,9 @@ local function drawTabularRow(text, child, box, index, y)
   end
 end
 
--- The modal footer: Back on learning and cancellable children, the
--- forced-choice notice on party and target children, and the notice or
--- guidance caption outside learning. Bag paging and cancel ride the
+-- The modal footer: Back on cancellable children, the forced-choice
+-- notice on party and target children, and the notice or guidance
+-- caption. Bag paging and cancel ride the
 -- retail hitboxes painted with their rows, never separate steppers. The
 -- bag message page paints its refusal through the narration role
 -- (battle_bag_menu.c ShowMessage prints font 1 with fg 1/bg 15/shadow 2
@@ -3511,13 +3472,9 @@ end
 ---@param view table<string, unknown> internal semantic snapshot carrying the staged text palettes
 ---@param child table<string, unknown> detached child view under drawing
 local function drawChildFooter(text, view, child)
-  -- Party and target children own no modal footer: the native roster
-  -- and the retail wrapper pages carry their own chrome.
-  if child.kind == "party" or child.kind == "target" then
-    return
-  end
-  if child.kind == "learn" then
-    text.drawText("BACK", CHILD_NOTICE.x, CHILD_NOTICE.y)
+  -- Wrapper children own no modal footer: the native roster and the
+  -- retail wrapper pages carry their own chrome.
+  if child.kind == "party" or child.kind == "target" or child.kind == "learn" then
     return
   end
   if child.kind == "bag" then
@@ -4426,6 +4383,10 @@ local function drawWrapperFaces(resources, view, child)
       button = MOVES_BUTTON[tonumber(press.button) or -1]
     elseif page == "move_detail" and tonumber(press.button) == 4 then
       button = 6
+    elseif page == "learn_move" then
+      button = ({ [0] = 23, [1] = 24, [2] = 25, [3] = 26, [4] = 27, [6] = 6 })[tonumber(press.button) or -1]
+    elseif page == "forget_move" then
+      button = ({ [0] = 28, [2] = 6 })[tonumber(press.button) or -1]
     end
     local frame = PRESS_FRAME[tonumber(press.phase) or 0]
     if button ~= nil and frame ~= nil then
@@ -4590,8 +4551,7 @@ end
 
 -- Draws the open child as a battle-local modal over the lower pane: the
 -- title, every projected row with its focus and disabled marks, and the
--- permitted Back and pocket controls. A staged learning confirmation
--- draws the two-option menu instead. Upper-battlefield drawing is
+-- permitted Back and pocket controls. Upper-battlefield drawing is
 -- untouched.
 ---@param resources table<string, unknown> borrowed application collaborators
 ---@param view table<string, unknown> internal semantic snapshot carrying the staged text palettes
@@ -4611,15 +4571,21 @@ local function drawChild(resources, view, child)
     drawChildFooter(text, view, child)
     return
   end
-  -- Party and target lists paint through the native party renderer
-  -- alone, and the mon-menu/summary/move pages paint through their
-  -- retail page painter alone: the barrier projects no invented rows,
-  -- so without native paint the modal stays blank like the pending
-  -- picker instead of inventing a modal list.
-  if child.kind == "party" or child.kind == "target" then
+  -- Party, target, and learn pages paint through their retail page
+  -- painters alone: the barrier projects no invented rows, so without
+  -- native paint the modal stays blank like the pending picker
+  -- instead of inventing a modal list.
+  if child.kind == "party" or child.kind == "target" or child.kind == "learn" then
     if type(child.partyPage) == "string" then
       local wrapper = child.partyPage --[[@as string]]
-      if wrapper == "mon_menu" or wrapper == "summary" or wrapper == "moves" or wrapper == "move_detail" then
+      if
+        wrapper == "mon_menu"
+        or wrapper == "summary"
+        or wrapper == "moves"
+        or wrapper == "move_detail"
+        or wrapper == "learn_move"
+        or wrapper == "forget_move"
+      then
         drawPartyPageChild(resources, view, child)
         return
       end
@@ -4629,12 +4595,11 @@ local function drawChild(resources, view, child)
   text.drawText(fitLabel(text, BattleChildText.title(child), CHILD_TITLE.maxWidth), CHILD_TITLE.x, CHILD_TITLE.y)
   local rows = child.rows --[[@as table<integer, table<string, unknown>>?]]
   if type(rows) == "table" then
-    local drawRow = child.kind == "learn" and drawLearnRow or drawTabularRow
     for index, row in ipairs(rows) do
       if index > 6 then
         break
       end
-      drawRow(text, child, row, index, CHILD_ROW_Y0 + (index - 1) * CHILD_ROW_H)
+      drawTabularRow(text, child, row, index, CHILD_ROW_Y0 + (index - 1) * CHILD_ROW_H)
     end
   end
   drawChildFooter(text, view, child)
@@ -4737,46 +4702,6 @@ function BattleRenderer.drawNativeChild(resources, child, _)
   return false
 end
 
----@param resources table<string, unknown> borrowed application collaborators
----@param view table<string, unknown> internal semantic snapshot
----@param child table<string, unknown> confirmed learning child view with source labels
-local function drawTwoOptionConfirmation(resources, view, child)
-  assert(resources.graphics, "the battle render borrows its host graphics")
-  assert(resources.assets, "the battle render borrows its asset holder")
-  local text = assert(resources.text, "the battle render borrows its text services")
-  -- The armed child control selects its source option through the same
-  -- child-to-source mapping the presented two-option pane uses.
-  local pressed = (function()
-    local armed = view.armed --[[@as table<string, unknown>?]]
-    if type(armed) == "table" and armed.scope == "child" then
-      return BattleMenuPresenter.CHILD_TWO_OPTION[armed.id]
-    end
-    return nil
-  end)()
-  local labels = assert(child.twoOption, "learning confirmation carries source-selected labels") --[[@as table<string, unknown>]]
-  local top = assert(labels.top, "the top option has its staged source label") --[[@as string]]
-  local bottom = assert(labels.bottom, "the bottom option has its staged source label") --[[@as string]]
-  local regions = assert(BattleMenuRegions.forLayout("two-option"), "the two-option menu has source regions")
-  -- Source text objects sit eight pixels above their centered anchors; a
-  -- pressed option raises its label two more pixels.
-  local function drawOption(label, optionId, palette)
-    local region = nil
-    for _, candidate in ipairs(regions) do
-      if candidate.id == optionId then
-        region = candidate
-        break
-      end
-    end
-    local box = assert(region, "two-option labels match their source control region")
-    local anchorY = box.y + math.floor(box.h / 2) + 3
-    local artId = optionId == "confirm" and "yes" or "cancel"
-    local y = anchorY - (pressed == artId and 2 or 0) - 8
-    drawRoleText(text, "menu", label, 128 - math.floor(measureRoleText(text, "menu", label) / 2), y, palette)
-  end
-  drawOption(top, "confirm", sourcePalette(view, "menu", 2, 1, 2, 3))
-  drawOption(bottom, "back", sourcePalette(view, "menu", 2, 10, 11, 12))
-end
-
 -- Menu layer sections by drawable menu layout.
 local MENU_SECTIONS = { command = "command", moves = "moves", target = "target", ["two-option"] = "twoOption" }
 
@@ -4815,11 +4740,7 @@ local function drawInteraction(resources, view, content, placement)
     if BattleRenderer.drawNativeChild(resources, child, placement) then
       return
     end
-    if child.kind == "learn" and type(child.confirmation) == "table" then
-      drawTwoOptionConfirmation(resources, view, child)
-    else
-      drawChild(resources, view, child)
-    end
+    drawChild(resources, view, child)
     return
   end
   local graphics = assert(resources.graphics, "the battle render borrows its host graphics")
@@ -4838,7 +4759,7 @@ local function drawInteraction(resources, view, content, placement)
   -- confirm/back cells, so both the pressed feedback and the source plane
   -- blend resolve against the drawn layout.
   local menuView = view
-  if view.mode == "shift" or view.mode == "use-next" then
+  if view.mode == "shift" or view.mode == "use-next" or view.mode == "confirm" then
     menuView = {}
     for key, value in pairs(view) do
       menuView[key] = value
@@ -4859,6 +4780,7 @@ local function drawInteraction(resources, view, content, placement)
     or view.mode == "target"
     or view.mode == "shift"
     or view.mode == "use-next"
+    or view.mode == "confirm"
     or (view.mode == "outcome" and view.completionQuestion == true)
   -- Retail hides every plane but SUB_2 while no menu is open
   -- (BattleInput_ShowOnlySubBgLayer2): the plain backdrop without
@@ -5059,8 +4981,8 @@ function BattleRenderer.drawCompactDock(resources, view, dock)
   })
 end
 
--- Presents the learning confirmation two-option planes through the
--- sub engine with the armed child control selecting its source option.
+-- Presents the source two-option planes through the sub engine with
+-- the armed child control selecting its source option.
 ---@param resources table<string, unknown> borrowed application collaborators
 ---@param view table<string, unknown> semantic snapshot carrying the menu layers and armed control
 ---@param overlay (fun(pressed: string?))? label content behind the planes
@@ -5170,25 +5092,131 @@ local function drawEvolutionSummary(resources, state, pane)
   renderer:drawPane(status, pane, bundle)
 end
 
+---@param color string source palette fade color
+---@return number, number, number RGB target color
+local function evolutionFadeColor(color)
+  if color == "white" then
+    return 1, 1, 1
+  end
+  assert(color == "black", "EvolutionScene palette fades target black or white")
+  return 0, 0, 0
+end
+
+-- Returns the staged narration palette with the retail PaletteBlink
+-- substitution applied: while the blink beat sits at 24..31, MAIN_BG
+-- palette 11 slots 11-14 show slot 15, so staged entries 12-15 take
+-- entry 16. The message fg/shadow resolve from entries 2-3, so today's
+-- text triple is unchanged; any future content on the blinked slots
+-- shimmers exactly like the source instead of staying frozen.
+---@param colors table[] staged sixteen-color narration palette
+---@return table[] palette with the blink substitution applied
+local function blinkRemappedPaletteColors(colors)
+  assert(#colors == 16, "narration palettes carry sixteen staged colors")
+  local remapped = {}
+  for index, color in ipairs(colors) do
+    remapped[index] = color
+  end
+  local substitute = assert(colors[16], "narration palettes carry their slot-15 color")
+  remapped[12] = substitute
+  remapped[13] = substitute
+  remapped[14] = substitute
+  remapped[15] = substitute
+  return remapped
+end
+
 -- Draws live SPL particle systems over the evolution pane through the
--- retained sibling overlay wrapper. The battle-composed main scene owns
--- its own primitive path; this child pane keeps the overlay draw.
+-- shared collector and the shared two-pass projection: opaque and cutout
+-- primitives paint first, then translucent primitives paint far-first over
+-- them, so the evolution pane classifies identical primitives to the
+-- battle compositor instead of a parallel path.
 ---@param graphics table<string, unknown> injected host graphics
----@param systems table<integer, { simulation: SplParticleSimulation, textures: table<integer, table<string, unknown>> }>|nil live systems in creation order
+---@param systems table<integer, { simulation: SplParticleSimulation, textures: table<integer, table<string, unknown>>, textureAlphaUsage: table<integer, table<string, unknown>>? }>|nil live systems in creation order
 local function drawParticleSystems(graphics, systems)
   if systems == nil then
     return
   end
-  for _, system in ipairs(systems) do
-    ---@param _ table<string, unknown>
-    ---@param particle table<string, unknown>
-    ---@param child table<string, unknown>|nil
-    ---@return table<string, unknown>|userdata staged texture handle behind the particle
-    local function resolveTexture(_, particle, child)
-      local texNo = child ~= nil and child.texNo or particle.texNo
-      return assert(system.textures[texNo], "particle texture is staged")
-    end
-    SplParticleDraw.draw(graphics, system.simulation, { centerX = 128, centerY = 96, resolveTexture = resolveTexture })
+  SplParticleDraw.drawSystems(graphics, systems, 128, 96)
+end
+
+-- Draws one evolution Pokepic under the active picture fade: a live
+-- Pokepic palette fade toward white or black lerps every sampled texel
+-- through the shared palette-fade shader (the retail
+-- Pokepic_StartPaletteFade blend), exactly like the battle copy path,
+-- instead of tinting the draw color, which leaves the sprite in full
+-- color. Without a fade the portrait draws through the exact sampler.
+---@param graphics table<string, unknown> host graphics
+---@param assets table<string, unknown> battle image owner
+---@param selector string canonical portrait selector
+---@param frame integer source Pokepic animation frame
+---@param x number center x
+---@param y number center y
+---@param scale number uniform scale
+---@param fade table<string, unknown>? active picture palette fade with `color` and `coefficient`
+local function drawFadedEvolutionPortrait(graphics, assets, selector, frame, x, y, scale, fade)
+  local image = evolutionPortrait(assets, selector, frame)
+  if image == nil then
+    return
+  end
+  local picture = pictureImage(image)
+  if picture == nil then
+    return
+  end
+  if type(fade) ~= "table" then
+    drawEvolutionPortrait(graphics, image, picture, x, y, scale)
+    return
+  end
+  local coefficient = assert(fade.coefficient, "Pokepic fades carry a blend coefficient")
+  if type(coefficient) ~= "number" or coefficient <= 0 then
+    drawEvolutionPortrait(graphics, image, picture, x, y, scale)
+    return
+  end
+  local red, green, blue = evolutionFadeColor(assert(fade.color, "Pokepic fades carry a blend color"))
+  local palette = nil
+  if picture.imageKind == "r8" then
+    palette = assert(picture.palette, "indexed portrait fades resolve through their exact palette")
+  end
+  local width, height
+  if image.quad ~= nil then
+    width = assert(image.frameW, "portrait page frames carry their width") --[[@as number]]
+    height = assert(image.frameH, "portrait page frames carry their height") --[[@as number]]
+  else
+    width, height = picture.image:getDimensions()
+  end
+  if image.quad ~= nil then
+    drawPaletteFaded(
+      graphics,
+      { red, green, blue },
+      coefficient,
+      palette,
+      0,
+      false,
+      picture.image,
+      image.quad,
+      x,
+      y,
+      0,
+      scale,
+      scale,
+      width / 2,
+      height / 2
+    )
+  else
+    drawPaletteFaded(
+      graphics,
+      { red, green, blue },
+      coefficient,
+      palette,
+      0,
+      false,
+      picture.image,
+      x,
+      y,
+      0,
+      scale,
+      scale,
+      width / 2,
+      height / 2
+    )
   end
 end
 
@@ -5211,6 +5239,7 @@ local function drawEvolutionMain(resources, evolution, textPalette)
   local selectors = state.pokepicSelectors --[[@as table<string, string>?]]
   local oldScale = assert(presentation.oldPictureScale, "evolution views carry the old Pokepic scale") / 256
   local newScale = assert(presentation.newPictureScale, "evolution views carry the new Pokepic scale") / 256
+  local pictureFade = presentation.picturePaletteFade --[[@as table<string, unknown>?]]
   graphics.push("all")
   graphics.setBlendMode("alpha", "alphamultiply")
   graphics.setColor(0, 0, 0, 1)
@@ -5220,26 +5249,21 @@ local function drawEvolutionMain(resources, evolution, textPalette)
   if background ~= nil then
     drawArtwork(graphics, background, nil, 0, 0)
   end
+  -- Retail Pokepics are OBJs: the outside window mask keeps BG1 and OBJ
+  -- visible, so the portraits draw full-screen while only the BG0 3D
+  -- particles stay clipped to the narrowing window.
+  if selectors ~= nil then
+    local function drawPicture(selector, scale, frame, xOffset)
+      if scale <= 0 then
+        return
+      end
+      drawFadedEvolutionPortrait(graphics, assets, selector, frame, center.x + xOffset, center.y, scale, pictureFade)
+    end
+    drawPicture(selectors.old, oldScale, presentation.oldPictureFrame or 0, presentation.oldPictureXOffset or 0)
+    drawPicture(selectors.new, newScale, presentation.newPictureFrame or 0, presentation.newPictureXOffset or 0)
+  end
   if bottom > top then
     LogicalSurface.clip(graphics, { x = 0, y = top, width = 256, height = bottom - top }, function()
-      local function drawPicture(selector, scale, frame, xOffset)
-        if scale <= 0 then
-          return
-        end
-        local image = evolutionPortrait(assets, selector, frame)
-        if image == nil then
-          return
-        end
-        local picture = pictureImage(image)
-        if picture == nil then
-          return
-        end
-        drawEvolutionPortrait(graphics, image, picture, center.x + xOffset, center.y, scale)
-      end
-      if selectors ~= nil then
-        drawPicture(selectors.old, oldScale, presentation.oldPictureFrame or 0, presentation.oldPictureXOffset or 0)
-        drawPicture(selectors.new, newScale, presentation.newPictureFrame or 0, presentation.newPictureXOffset or 0)
-      end
       drawParticleSystems(graphics, presentation.particleSystems --[[@as table<integer, table<string, unknown>>?]])
     end)
   end
@@ -5250,6 +5274,11 @@ local function drawEvolutionMain(resources, evolution, textPalette)
   if type(message) == "string" and message ~= "" then
     local graphicsText = assert(resources.text, "evolution messages use the battle text services")
     local colors = assert(textPalette, "evolution messages use the staged narration text palette").colors --[[@as table[] ]]
+    -- The sub-screen menu keeps its own SUB_BG palette; only the
+    -- main-pane message rides the blinked MAIN_BG font palette.
+    if presentation.blinkSubstituting == true then
+      colors = blinkRemappedPaletteColors(colors)
+    end
     local palette = paletteFromColors(colors, 0, 1, 2, 15)
     LogicalSurface.clip(graphics, messageBox, function()
       local row = 0
@@ -5321,74 +5350,17 @@ local function drawEvolutionWaiting(graphics)
   graphics.pop()
 end
 
----@param color string source palette fade color
----@return number, number, number RGB target color
-local function evolutionFadeColor(color)
-  if color == "white" then
-    return 1, 1, 1
-  end
-  assert(color == "black", "EvolutionScene palette fades target black or white")
-  return 0, 0, 0
-end
-
----@param resources table<string, unknown> borrowed application collaborators
----@param state table<string, unknown> evolution child render state
-local function drawEvolutionPictureFade(resources, state)
-  local stateView = assert(state.presentation, "evolution fades read their child presentation") --[[@as table<string, unknown>]]
-  local presentation = assert(stateView.presentation, "evolution fades read source picture state") --[[@as table<string, unknown>]]
-  local fade = stateView.picturePaletteFade --[[@as table<string, unknown>?]]
-  if fade == nil then
-    return
-  end
-  local graphics = assert(resources.graphics, "evolution picture fades borrow host graphics")
-  local assets = assert(resources.assets, "evolution picture fades borrow battle image handles")
-  local selectors = stateView.pokepicSelectors --[[@as table<string, string>?]]
-  if selectors == nil then
-    return
-  end
-  local window = assert(presentation.window, "evolution picture fades follow the retail window") --[[@as table<string, number>]]
-  local center = assert(presentation.pictureCenter, "evolution picture fades use the Pokepic center") --[[@as table<string, number>]]
-  local red, green, blue = evolutionFadeColor(assert(fade.color, "Pokepic fades carry a blend color"))
-  local alpha = assert(fade.coefficient, "Pokepic fades carry a blend coefficient") / 16
-  if alpha <= 0 then
-    return
-  end
-  graphics.push("all")
-  graphics.setBlendMode("alpha", "alphamultiply")
-  graphics.setColor(red, green, blue, alpha)
-  LogicalSurface.clip(graphics, {
-    x = 0,
-    y = assert(window.top),
-    width = 256,
-    height = math.max(0, assert(window.bottom) - window.top),
-  }, function()
-    for _, role in ipairs({ "old", "new" }) do
-      local scale = assert(presentation[role .. "PictureScale"]) / 256
-      if scale > 0 then
-        local frame = assert(presentation[role .. "PictureFrame"]) --[[@as integer]]
-        local image = evolutionPortrait(assets, selectors[role], frame)
-        if image ~= nil then
-          local picture = pictureImage(image)
-          if picture ~= nil then
-            local xOffset = presentation[role .. "PictureXOffset"] --[[@as number?]]
-            drawEvolutionPortrait(graphics, image, picture, center.x + (xOffset or 0), center.y, scale)
-          end
-        end
-      end
-    end
-  end)
-  graphics.pop()
-end
-
 ---@param resources table<string, unknown> borrowed application collaborators
 ---@param child table<string, unknown> evolution child render view
 ---@param pane string destination source screen
 local function drawEvolutionFade(resources, child, pane)
-  if pane == "main" then
-    drawEvolutionPictureFade(resources, child)
-  end
+  local _ = pane
+  -- The presenter projects both palette fades onto the inner scene
+  -- state, never the outer child record: reading the outer level draws
+  -- no fade while the entry, transformation, and finish beats run.
   local stateView = assert(child.presentation, "evolution fades read their child presentation") --[[@as table<string, unknown>]]
-  local fade = stateView.scenePaletteFade --[[@as table<string, unknown>?]]
+  local scene = assert(stateView.presentation, "evolution fades read their inner scene state") --[[@as table<string, unknown>]]
+  local fade = scene.scenePaletteFade --[[@as table<string, unknown>?]]
   if fade == nil then
     return
   end
@@ -5439,7 +5411,18 @@ end
 function BattleRenderer.drawPane(resources, view, paneId, content, placement, compactUI)
   assert(type(resources) == "table", "pane drawing borrows its resources")
   assert(type(view) == "table", "pane drawing reads its snapshot")
-  local child = view.mode == "child" and view.childView or nil
+  -- Postbattle evolution completions project their view through the
+  -- outcome mode, not a battle-action child: the completion lane owns no
+  -- subflow, so the controller never enters the child mode while the
+  -- scene runs. Gate the evolution pane on the view kind instead of the
+  -- controller mode; every other child still requires the child mode.
+  local stagedChild = view.childView
+  local child = nil
+  if type(stagedChild) == "table" and stagedChild.kind == "evolution" and type(stagedChild.presentation) == "table" then
+    child = stagedChild
+  elseif view.mode == "child" then
+    child = stagedChild
+  end
   -- The capture nickname lane draws the real naming screen in the
   -- interaction pane (the lower-screen keyboard with its entry and mon
   -- subject) while the detail pane keeps the centered specimen over the
@@ -5463,14 +5446,18 @@ function BattleRenderer.drawPane(resources, view, paneId, content, placement, co
     end
   end
   if type(child) == "table" and child.kind == "evolution" and type(child.presentation) == "table" then
+    local palettes = view.textPalettes --[[@as table<string, table<string, unknown>>?]]
     if paneId == "detail" or paneId == "interaction" then
-      local palettes = view.textPalettes --[[@as table<string, table<string, unknown>>?]]
       BattleRenderer.drawEvolutionScreen(
         resources,
         child,
         paneId == "detail" and "main" or "sub",
         palettes ~= nil and palettes.narration or nil
       )
+    elseif paneId == "compact" then
+      -- Single-pane hosts have no sub screen: the compact pane carries
+      -- the main evolution scene alone.
+      BattleRenderer.drawEvolutionScreen(resources, child, "main", palettes ~= nil and palettes.narration or nil)
     end
   elseif paneId == "compact" then
     drawCompactScene(resources, view, content or {}, compactUI)

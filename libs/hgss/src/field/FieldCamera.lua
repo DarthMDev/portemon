@@ -231,7 +231,18 @@ end
 ---@param pose {distanceFx32: integer, angleXRaw: integer, angleYRaw: integer, perspectiveRaw: integer}
 function FieldCamera:setTransitionPose(pose)
   assert(type(pose) == "table", "source transition camera pose is required")
-  assert(type(pose.distanceFx32) == "number" and pose.distanceFx32 > 0, "source camera distance is positive fx32")
+  -- The source Camera_SetDistance validates nothing: battle transitions
+  -- legitimately drive the distance through zero and below (the cave
+  -- routes close 1000 world units from a 666-unit field distance), so any
+  -- finite integer fx32 target is accepted here exactly like the source.
+  assert(
+    type(pose.distanceFx32) == "number"
+      and pose.distanceFx32 == pose.distanceFx32
+      and pose.distanceFx32 ~= math.huge
+      and pose.distanceFx32 ~= -math.huge
+      and pose.distanceFx32 % 1 == 0,
+    "source camera distance is integer fx32"
+  )
   assert(type(pose.angleXRaw) == "number" and pose.angleXRaw % 1 == 0, "source camera pitch is an integer")
   assert(type(pose.angleYRaw) == "number" and pose.angleYRaw % 1 == 0, "source camera yaw is an integer")
   assert(type(pose.perspectiveRaw) == "number" and pose.perspectiveRaw % 1 == 0, "source perspective is an integer")
@@ -261,11 +272,19 @@ function FieldCamera:distanceTiles()
 end
 
 -- Moves the eye along the camera ray to a new distance from the target (the
--- source Camera_SetDistance); angles and perspective are untouched, and the
--- previous eye stays so the render interpolates across the change.
+-- source Camera_SetDistance, which validates nothing); angles and
+-- perspective are untouched, and the previous eye stays so the render
+-- interpolates across the change. Retail battle transitions drive this
+-- through zero and below, so any finite target is accepted.
 ---@param distanceTiles number
 function FieldCamera:setDistanceTiles(distanceTiles)
-  assert(type(distanceTiles) == "number" and distanceTiles > 0, "camera distance must be positive")
+  assert(
+    type(distanceTiles) == "number"
+      and distanceTiles == distanceTiles
+      and distanceTiles ~= math.huge
+      and distanceTiles ~= -math.huge,
+    "camera distance must be finite"
+  )
   self._transitionDistanceTiles = distanceTiles
   self.distance = distanceTiles
   self._projectionDirty = true
@@ -495,6 +514,24 @@ end
 -- Translate the local coordinate frame after physical coverage changes. This
 -- is a coordinate-system event, not terrain motion, so it never writes the Y
 -- history ring.
+-- Mirrors the source Camera_SetHistoryEnabled: while disabled the Y ring
+-- freezes (no push/pop) and the camera tracks the player directly; the
+-- placement and transport owners below disable around their discontinuity
+-- so a stale delayed Y cannot flush through a visible snap or carry.
+---@param enabled boolean
+function FieldCamera:setHistoryEnabled(enabled)
+  assert(type(enabled) == "boolean", "camera history flag required")
+  self.historyEnabled = enabled
+end
+
+-- Clears the Y delay line so a snap or a ride never replays pre-snap motion
+-- while it settles. The source rebuilds the camera on map swaps (fresh
+-- history); in-map placements and transports reuse the live camera and
+-- must clear the line themselves.
+function FieldCamera:resetHistory()
+  self.history:reset()
+end
+
 function FieldCamera:rebase(deltaX, deltaY, deltaZ)
   assert(
     type(deltaX) == "number" and type(deltaY) == "number" and type(deltaZ) == "number",
@@ -553,6 +590,10 @@ function FieldCamera:adjustTransition(profile, adjustment)
   copyComponents(self.previousEye, self.eye)
   self.cameraSourceY = anchorY
   self.cameraAppliedY = target.y - offset.y
+  -- An in-map placement is a discontinuity like the source's
+  -- Camera_SetFixedTarget snap: the delayed Y line must not replay
+  -- pre-snap motion while the fresh anchor settles.
+  self:resetHistory()
 end
 
 -- Observes the live perspective half angle in whole Nintendo raw units
@@ -618,6 +659,13 @@ function FieldCamera:view(alpha)
     targetX, targetY, targetZ = targetX + strike.offset.x, targetY + strike.offset.y, targetZ + strike.offset.z
   end
   local up = self.up
+  -- A zero-distance transition frame puts the eye exactly on the target
+  -- (the source drives the distance through zero with no validation).
+  -- There is no forward vector to look along, so keep the last valid view
+  -- instead of faulting the launch on one degenerate frame.
+  if eyeX == targetX and eyeY == targetY and eyeZ == targetZ then
+    return self._viewArray
+  end
   Matrix4.lookAtInto(self._viewBuffer, eyeX, eyeY, eyeZ, targetX, targetY, targetZ, up.x, up.y, up.z)
   Matrix4.toArrayBufferInto(self._viewArray, self._viewBuffer)
   return self._viewArray

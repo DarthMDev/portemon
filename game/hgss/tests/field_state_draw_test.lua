@@ -1769,6 +1769,9 @@ local function gatedSessionOptions(input, lifecycles, enterMapActors)
       updateFixed = function()
         return false
       end,
+      advanceTickMotion = function()
+        return false
+      end,
       clearGesturePresentation = function() end,
       presentationState = function(self)
         local locomotionActive = self.motion == "walking" or self.motion == "turning" or self.motion == "jumping"
@@ -2131,6 +2134,9 @@ function T.destination_frames_draw_and_acknowledge_only_after_successful_present
         worldZ = 0,
         motion = "idle",
         updateFixed = function()
+          return false
+        end,
+        advanceTickMotion = function()
           return false
         end,
         clearGesturePresentation = function() end,
@@ -3082,6 +3088,67 @@ function T.cut_in_created_during_runtime_update_is_prepared_and_admitted_before_
   state.presentationResources.syncPlayerOptions = function() end
   state:update(0)
   Assert.deepEqual(events, { "runtime", "prepare", "admit" })
+  Assert.equal(state.runtime.scripts.fieldMoveCue:cutInPresentation().id, 7)
+end
+
+function T.cut_in_created_during_runtime_update_waits_for_its_cold_portrait_page()
+  local events = {}
+  local cue
+  cue = {
+    cutInAdmissionRequest = function()
+      if not cue.pending then
+        return nil
+      end
+      return { id = 7, playerGender = nil }
+    end,
+    admitCutIn = function(_, id)
+      Assert.equal(id, 7)
+      cue.pending = false
+      cue.admitted = true
+      events[#events + 1] = "admit"
+    end,
+    cutInPresentation = function()
+      return cue.admitted and { id = 7 } or nil
+    end,
+    landingPresentation = function()
+      return nil
+    end,
+  }
+  local runtime = {
+    update = function()
+      events[#events + 1] = "runtime"
+      cue.pending = true
+    end,
+    playerData = { profile = { gender = 0 }, options = {} },
+    scripts = { fieldMoveCue = cue },
+    runtimeMap = { sceneRuntime = { mapDraws = {}, staticBuildingDraws = {}, animatedBuildingDraws = {} } },
+    monNaming = InactiveMonNaming.new(),
+    pcApplicationHost = idlePcApplicationHost(),
+    fishingHost = { updateFixed = function() end, notice = function() end },
+    fieldEntranceIndicator = { status = function() return { visible = false } end },
+    applicationHost = { isActive = function() return false end },
+    session = { mapEntryMode = "initial" },
+  }
+  local state = stateWith(runtime)
+  state.actorPresentation = { sync = function() return true end }
+  local pageReady = false
+  state.presentationResources.prepareFieldMoveCutIn = function(_, request, derivedAssets)
+    Assert.equal(request.id, 7)
+    Assert.equal(request.playerGender, "male")
+    Assert.equal(derivedAssets, runtime.derivedAssets)
+    events[#events + 1] = "prepare"
+    if pageReady then
+      return 7
+    end
+    return nil
+  end
+  state.presentationResources.syncPlayerOptions = function() end
+  state:update(0)
+  Assert.deepEqual(events, { "runtime", "prepare" }, "a cold portrait page reports pending, never admitted")
+  Assert.isNil(state.runtime.scripts.fieldMoveCue:cutInPresentation())
+  pageReady = true
+  state:update(0)
+  Assert.deepEqual(events, { "runtime", "prepare", "runtime", "prepare", "admit" })
   Assert.equal(state.runtime.scripts.fieldMoveCue:cutInPresentation().id, 7)
 end
 

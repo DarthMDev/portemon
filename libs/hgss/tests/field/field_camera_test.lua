@@ -547,6 +547,36 @@ function T.transition_adjustment_reanchors_real_camera_pairs()
   Assert.deepEqual(camera.previousEye, camera.eye)
 end
 
+-- An in-map placement is a discontinuity: the delayed Y line must not replay
+-- the walk that arrived at the warp while the fresh anchor settles, and the
+-- placement owner can freeze the line around its snap like the source
+-- Camera_SetHistoryEnabled pair.
+function T.transition_adjustment_clears_the_delayed_y_line()
+  local camera = FieldCamera.new(profile({ targetOffsetTiles = { x = 0, y = 0, z = 0 } }), {
+    initialTarget = { x = 0, y = 0, z = 0 },
+  })
+  for tick = 1, 10 do
+    camera:updateFixed({ x = 0, y = tick, z = 0 })
+  end
+  Assert.isTrue(camera.history.writes > 7, "the arrival walk primes the delay line")
+  camera:setTransitionPlayer({
+    renderPosition = function()
+      return { x = 4, y = 5, z = 6 }
+    end,
+  })
+  camera:adjustTransition(3, "horizontal_stairs")
+  Assert.equal(camera.history.writes, 0, "the placement clears stale Y deltas")
+  camera:updateFixed({ x = 4, y = 5, z = 6 })
+  Assert.equal(camera.target.y, 5, "a settled anchor stays settled")
+  camera:setHistoryEnabled(false)
+  camera:updateFixed({ x = 4, y = 9, z = 6 })
+  Assert.equal(camera.target.y, 9, "a disabled line tracks Y directly")
+  camera:setHistoryEnabled(true)
+  camera:resetHistory()
+  camera:updateFixed({ x = 4, y = 9, z = 6 })
+  Assert.equal(camera.target.y, 9, "a reset line restarts live before delaying again")
+end
+
 function T.elms_lab_profile_has_exact_canonical_orthographic_extents()
   local halfFov = angleIndexToRadians(0x0281)
   local camera = FieldCamera.new(
@@ -791,6 +821,32 @@ function T.a_translation_path_is_abandoned_where_it_stands()
   camera:updateFixed({ x = 0, y = 0, z = 10 })
   Assert.near(camera.target.x, reached, 1e-9, "the abandoned path moved nothing further")
   Assert.isTrue(reached > 0, "the abandoned path kept the step it applied")
+end
+
+-- Retail battle transitions drive the live distance through zero and below:
+-- the cave routes close 1000 world units from a 666-unit field distance and
+-- the plain routes close 500 units from small field distances, while the
+-- source Camera_SetDistance validates nothing. The camera must accept any
+-- finite transition target like the source instead of faulting the launch,
+-- and the degenerate zero-distance frame must keep a readable view.
+function T.transition_distance_targets_pass_through_zero_without_faulting()
+  local camera = FieldCamera.new(newBarkProfile(), { initialTarget = { x = 0, y = 0, z = 0 } })
+  camera:view(1)
+  camera:setDistanceTiles(10.432)
+  Assert.near(camera:distanceTiles(), 10.432, 1e-9, "a positive transition target lands")
+  camera:setDistanceTiles(0)
+  Assert.equal(camera:distanceTiles(), 0, "the zero crossing itself is a valid transition target")
+  local zeroView = camera:view(1)
+  Assert.equal(#zeroView, 16, "the zero-distance frame keeps a readable view")
+  camera:setDistanceTiles(-20.8203125)
+  Assert.near(camera:distanceTiles(), -20.8203125, 1e-9, "a cave close from a field distance lands past zero")
+  camera:setTransitionPose({
+    distanceFx32 = -100,
+    angleXRaw = 0,
+    angleYRaw = 0,
+    perspectiveRaw = camera:rawPerspective(),
+  })
+  Assert.near(camera:distanceTiles(), -100 / 65536, 1e-12, "a computed camera pose lands past zero")
 end
 
 return { tests = T }

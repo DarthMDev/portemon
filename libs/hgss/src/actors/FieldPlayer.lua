@@ -221,6 +221,19 @@ local function recoverableMovementError(err)
   return err.code == "FIELD_COORDINATES_OUT_OF_COVERAGE" or SurfaceResolver.isStepRejection(err)
 end
 
+-- The gym mechanism swaps runtimeMap.terrain under the player when its
+-- dynamic plate installs or removes (and coverage recenters replace the
+-- composed terrain the same way): a cached resolver would otherwise keep
+-- resolving against the retired object, so a current surface on the
+-- swapped-in plate reads as missing and the step crashes instead of
+-- resolving. Resync lazily before every cached-terrain resolve.
+---@param self FieldPlayer
+local function syncResolver(self)
+  if self.resolver.terrain ~= self.currentMap.terrain then
+    self.resolver = SurfaceResolver.new(self.currentMap.terrain)
+  end
+end
+
 ---@param options FieldPlayerOptions
 ---@return FieldPlayer
 function FieldPlayer.new(options)
@@ -336,6 +349,7 @@ end
 ---@param tiles integer? distance in tiles from the committed tile (default 1)
 ---@return table<string, unknown>?
 function FieldPlayer:_resolveStep(direction, bypassBlocking, planned, tiles)
+  syncResolver(self)
   local delta = assert(DELTAS[direction], "unknown field direction " .. tostring(direction))
   tiles = tiles or 1
   local destinationX, destinationZ = self.fieldX + delta.x * tiles, self.fieldZ + delta.z * tiles
@@ -795,6 +809,22 @@ function FieldPlayer:resolveStep(direction)
   return self:_resolveStep(direction)
 end
 
+-- Non-mutating disembark query for tap navigation while surfing: ordinary
+-- resolveStep refuses the shore so the session can arbitrate the
+-- disembark task, but the route planner and the navigation admission need
+-- the terrain-valid landing to plan and emit the final shore edge (which
+-- the session still converts into the disembark task). Nil unless the
+-- decision is a disembark or its destination fails to resolve.
+---@param direction FieldDirection
+---@return { fieldX: integer, fieldZ: integer, localX: integer, localZ: integer, worldX: number, worldY: number, worldZ: number, surfaceId: integer }|nil
+function FieldPlayer:resolveDisembarkStep(direction)
+  assert(DELTAS[direction], "unknown field direction " .. tostring(direction))
+  if self:_stepDecision(direction).kind ~= "disembark" then
+    return nil
+  end
+  return self:_resolveStep(direction)
+end
+
 -- Turn in place: the same facing-only mutation the script `turn` service
 -- performs, exposed as a narrow public operation so callers that need
 -- deterministic facing setup do not have to attempt a movement step.
@@ -838,6 +868,7 @@ function FieldPlayer:tryStep(direction, run)
 end
 
 function FieldPlayer:_resolveLedgeLanding(direction)
+  syncResolver(self)
   local delta = assert(DELTAS[direction], "unknown field direction " .. tostring(direction))
   local landingX, landingZ = self.fieldX + delta.x * 2, self.fieldZ + delta.z * 2
   local ok, result = pcall(function()
@@ -1129,6 +1160,32 @@ function FieldPlayer:_advanceJump()
   self.from, self.to = nil, nil
   self:_commitTile("jump")
   return true
+end
+
+-- Advance session-tick-owned scripted motion one fixed tick: the field-move
+-- traversal the fixed field update owns ("tick" advancement). Suppressed
+-- ticks (a script lock holding player input) freeze ordinary steps, slides,
+-- and caller-owned actions, so only the session-owned motion progresses
+-- here and manual input can never move the player. Returns true when a
+-- motion settled this tick.
+---@return boolean stepCompleted
+function FieldPlayer:advanceTickMotion()
+  local scripted = self._scriptedMotion
+  if scripted == nil or scripted.advancement ~= "tick" then
+    return false
+  end
+  if self._transport ~= nil then
+    return false
+  end
+  self.previousWorldX, self.previousWorldY, self.previousWorldZ = self.worldX, self.worldY, self.worldZ
+  if self.motion == "walking" then
+    return self:_advanceStep()
+  elseif self.motion == "turning" then
+    return self:_advanceTurn()
+  elseif self.motion == "jumping" then
+    return self:_advanceJump()
+  end
+  return false
 end
 
 ---@param input table<string, unknown>?

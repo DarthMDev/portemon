@@ -44,8 +44,9 @@ local SE_WATER_FIELD_MOVE = "SEQ_SE_DP_FW463"
 local WHIRLPOOL_ROTATION = { north = 180, south = 0, west = 270, east = 90 }
 local CLIMB_ROTATION = { north = 180, south = 0, west = 270, east = 90 }
 
--- Source Task_Surf mounts after an 11-update wait and hops only once a
--- second 11-update wait has passed (timer incremented past 10 each time).
+-- Source Task_Surf: SURF_STATE_START_BGM double-steps past SURF_STATE_WAIT,
+-- so the performer prelude runs immediately and the mount hops only after
+-- the single 11-update SURF_STATE_WAIT_MOUNT (timer incremented past 10).
 local SURF_MOUNT_WAIT_TICKS = 11
 
 -- Source movement ids per traversal gait: Surf, Stop Surfing, and Rock Climb
@@ -318,8 +319,13 @@ function FieldMoveWorld:cheerPerformingFollower(plan)
   end
 end
 
--- Run the Surf-specific task prelude after its source wait: ordinary cut-in
--- and recall, or the adjacent lead's jump, cry, and field-move hide.
+-- Run the Surf-specific task prelude: ordinary cut-in and recall, or the
+-- adjacent lead's jump, cry, and field-move hide. The source overlaps the
+-- jump and the cry (START_ANIM jumps, PLAY_CRY cries on the next update)
+-- and hides once the cry finishes while the jump still runs; the hide
+-- parks the follower on the player first, like the source hide walking it
+-- to the player before the mount, so the mount hop commits with the trail
+-- already drained instead of walking (and revealing) the follower.
 ---@param plan table<string, unknown>
 ---@return boolean complete
 function FieldMoveWorld:advanceSurfPrelude(plan)
@@ -333,9 +339,6 @@ function FieldMoveWorld:advanceSurfPrelude(plan)
         party:cheerFollower("water")
       end
       cutin:startFollowerJump(water and 2 or 1)
-      assert(self._cry, "a performing Surf follower requires the move-user cry owner"):start(
-        assert(plan.slot, "Surf cries identify the selected party slot")
-      )
       plan.surfPresentationPhase = "performer"
     else
       cutin:startCutIn({ slot = assert(plan.slot, "Surf cut-ins identify the selected party slot") })
@@ -355,14 +358,23 @@ function FieldMoveWorld:advanceSurfPrelude(plan)
     if plan.surfJumpDone ~= true then
       plan.surfJumpDone = cutin:followerJumpDone()
     end
-    if not assert(self._cry, "Surf cry completion requires its owner"):done() then
+    local cry = assert(self._cry, "a performing Surf follower requires the move-user cry owner")
+    if plan.surfCryStarted ~= true then
+      cry:start(assert(plan.slot, "Surf cries identify the selected party slot"))
+      plan.surfCryStarted = true
       return false
     end
-    if not plan.surfJumpDone then
+    if not cry:done() then
       return false
     end
-    plan.followerHideLease =
-      assert(self._followingMon, "Surf field-move hide requires the following-mon owner"):hideUntilNextStep()
+    local followingMon = assert(self._followingMon, "Surf field-move hide requires the following-mon owner")
+    followingMon:moveToPlayer(
+      assert(
+        DIRECTION_RAW[assert(plan.segments[1], "Surf entry resolves its water tile").direction],
+        "Surf directions are cardinal"
+      )
+    )
+    plan.followerHideLease = followingMon:hideUntilNextStep()
     plan.surfPresentationPhase = "done"
   end
   assert(plan.surfPresentationPhase == "done", "Surf presenter entered an unknown phase")
@@ -405,8 +417,17 @@ function FieldMoveWorld:advanceTraversalPrelude(plan)
       if not assert(self._cry, "Rock Climb performance requires its selected-mon cry owner"):done() then
         return false
       end
-      plan.followerHideLease =
-        assert(self._followingMon, "Rock Climb hide requires the following-mon owner"):hideUntilNextStep()
+      -- Like the Surf performer, the source hide walks the follower to the
+      -- player before hiding it; park it there so the first hop commits
+      -- with the trail already drained instead of walking (and revealing) it.
+      local followingMon = assert(self._followingMon, "Rock Climb hide requires the following-mon owner")
+      followingMon:moveToPlayer(
+        assert(
+          DIRECTION_RAW[assert(plan.segments[1], "Rock Climb resolves its wall tile").direction],
+          "climb directions are cardinal"
+        )
+      )
+      plan.followerHideLease = followingMon:hideUntilNextStep()
     elseif plan.presentationPhase ~= "effects" then
       error("Rock Climb entered an unknown presentation phase " .. tostring(plan.presentationPhase), 0)
     end
@@ -538,6 +559,10 @@ function FieldMoveWorld:startRockClimbEffects(plan)
   plan.debrisRequests = {}
   plan.debrisTicks = 0
   plan.debrisEmissionActive = true
+  assert(
+    type(self._player.renderPositionInto) == "function",
+    "Rock Climb debris requires the player render-position port"
+  )
   plan.lastDebrisPosition = self._player:renderPositionInto({}, 1)
   self:playEffect(SE_ROCK_CLIMB_DEBRIS)
   self:spawnRockClimbDebris(plan)
@@ -1356,6 +1381,22 @@ function WarpPort:zoomSet(mode, amount, duration)
   world._zoom:set(mode, amount, duration)
 end
 
+-- A departure spin leaves the tile it starts on: any delayed Y still in the
+-- camera line belongs to the walk that arrived there, not to the spin, so
+-- clear it once when the spin (and its zoom) starts. Spinning itself never
+-- moves the player, so without this the line would replay the arrival walk
+-- underneath the spin and read as the camera catching up.
+function WarpPort:resetCameraHistory()
+  local cameraOf = self.world._camera
+  if cameraOf == nil then
+    return
+  end
+  local camera = cameraOf()
+  if camera ~= nil and camera.resetHistory ~= nil then
+    camera:resetHistory()
+  end
+end
+
 function WarpPort:zoomStep()
   self.world._zoom:step()
 end
@@ -1812,7 +1853,6 @@ local function planSurfEntry(self, runtimeMap, mapId, position, facing, delta)
   segments[1] = segment
   return {
     kind = SURF_ENTER,
-    preTicks = SURF_MOUNT_WAIT_TICKS,
     postTicks = SURF_MOUNT_WAIT_TICKS,
     segments = segments,
     sourceIdentity = { move = "surf", mapId = mapId, startFieldX = position.fieldX, startFieldZ = position.fieldZ },
@@ -2003,6 +2043,16 @@ local function planClimb(self, runtimeMap, mapId, position, facing, delta)
   end
   local segments = {}
   local currentY = position.worldY
+  -- Seed surface tracking from the standing tile so wall faces with no
+  -- walkable plate (a terrain hole between ramp plates) can still be
+  -- traversed on the previous surface at its current height.
+  local currentSurfaceId = nil
+  do
+    local standing = selectTraversalSurface(runtimeMap, position.fieldX, position.fieldZ, currentY, nil)
+    if standing ~= nil then
+      currentSurfaceId = standing.surfaceId
+    end
+  end
   local x, z = tileX, tileZ
   for _ = 1, MAX_TRAVERSAL_SEGMENTS do
     local cell = readTraversalTile(runtimeMap, x, z)
@@ -2023,7 +2073,14 @@ local function planClimb(self, runtimeMap, mapId, position, facing, delta)
       if perpendicularClimb then
         landingIntent = nil
       end
+      -- A climb wall is ascended or descended: the landing sits above the
+      -- wall base when climbing up and below the wall top when climbing
+      -- down, so the first matching plate in either direction wins.
+      -- A perpendicular wall keeps the resolver default instead.
       local landing = selectTraversalSurface(runtimeMap, x, z, currentY, landingIntent)
+      if landing == nil and landingIntent ~= nil then
+        landing = selectTraversalSurface(runtimeMap, x, z, currentY, "below")
+      end
       if landing == nil then
         return { kind = "not_here" }
       end
@@ -2064,7 +2121,17 @@ local function planClimb(self, runtimeMap, mapId, position, facing, delta)
     end
     local sample = selectTraversalSurface(runtimeMap, x, z, currentY, nil)
     if sample == nil then
-      return { kind = "not_here" }
+      -- A vertical wall face may have collision behavior but no walkable
+      -- plate covering its center (a hole between ramp plates). Keep
+      -- climbing on the previous surface at the current height instead of
+      -- refusing: the scripted traverse resolves its destination through
+      -- that surface and the landing still selects above/below.
+      if currentSurfaceId == nil then
+        return { kind = "not_here" }
+      end
+      sample = { worldY = currentY, surfaceId = currentSurfaceId }
+    else
+      currentSurfaceId = sample.surfaceId
     end
     if traversalTileOccupied(self, mapId, x, z, sample.surfaceId) then
       return { kind = "not_here", reason = "traversal_blocked" }

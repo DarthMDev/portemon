@@ -2824,13 +2824,40 @@ end
 
 function FieldRuntime:_load(loadOptions)
   local boot = {}
+  -- Attributable boot-phase timings for the field-entry performance
+  -- contract (R07): each synchronous boot phase records its own wall time
+  -- so a residual-hotspot table can name the actual dominator instead of
+  -- guessing. Timings are diagnostics only and never gate construction.
+  local clock = (love ~= nil and love.timer ~= nil and love.timer.getTime) or os.clock
+  local timings = {}
+  self.bootPhaseTimings = timings
+  local function measure(name, fn)
+    local started = clock()
+    local ok, err = pcall(fn)
+    timings[name] = (clock() - started) * 1000.0
+    if not ok then
+      error(err, 0)
+    end
+  end
   local ok, err = pcall(function()
-    self:_loadRuntimeAssets(boot, loadOptions)
-    self:_loadInitialWorld(boot)
-    self:_composeTransitions(boot)
-    self:_composeFieldUi(boot)
-    self:_composeFieldServices(boot)
-    self:_startFieldSession(boot)
+    measure("loadRuntimeAssets", function()
+      self:_loadRuntimeAssets(boot, loadOptions)
+    end)
+    measure("loadInitialWorld", function()
+      self:_loadInitialWorld(boot)
+    end)
+    measure("composeTransitions", function()
+      self:_composeTransitions(boot)
+    end)
+    measure("composeFieldUi", function()
+      self:_composeFieldUi(boot)
+    end)
+    measure("composeFieldServices", function()
+      self:_composeFieldServices(boot)
+    end)
+    measure("startFieldSession", function()
+      self:_startFieldSession(boot)
+    end)
   end)
   -- Construction is binary: a failed boot releases everything acquired so
   -- far exactly once, then the original failure propagates to the caller.
@@ -6712,6 +6739,13 @@ function FieldRuntime:_setLiveWeather(runtimeMap, weatherId, captureFlashCameraO
   if self.gymMechanism ~= nil then
     self.gymMechanism:applyEnvironment(runtimeMap)
   end
+  -- Dark-cave weather uses a max-density black fog preset that would bake
+  -- every fog-gated billboard to pitch black. The retail Flash aperture
+  -- (flash_darkness) provides the cave darkness instead, so actors stay
+  -- exempt exactly like the Ecruteak gym's fog exemption.
+  if runtimeMap.flashDarknessScale ~= nil then
+    environment.actorFogEnabled = false
+  end
   if captureFlashCameraOffset and self.player ~= nil and self.camera ~= nil then
     self:_captureFlashDarknessCameraOffset(runtimeMap, self.player, self.camera)
   end
@@ -6794,6 +6828,10 @@ function FieldRuntime:_retireFlashDarkness(runtimeMap)
   runtimeMap.flashDarknessTicks = nil
   runtimeMap.flashDarknessScale = nil
   runtimeMap.flashDarknessCameraOffset = nil
+  local environment = runtimeMap.renderEnvironment
+  if type(environment) == "table" then
+    environment.actorFogEnabled = nil
+  end
 end
 
 -- Advance the active map's field lighting from the injected local clock,
@@ -7149,6 +7187,24 @@ end
 -- dialogue must never be persisted, so dispose() saves against a cancelled
 -- dialogue -- and the field clearing means reset never leaves a hand-picked
 -- subset behind for its re-boot.
+---@return table<string, number> wall milliseconds per synchronous boot phase, in execution order
+function FieldRuntime:bootTimings()
+  local out = {}
+  for _, name in ipairs({
+    "loadRuntimeAssets",
+    "loadInitialWorld",
+    "composeTransitions",
+    "composeFieldUi",
+    "composeFieldServices",
+    "startFieldSession",
+  }) do
+    if self.bootPhaseTimings ~= nil and self.bootPhaseTimings[name] ~= nil then
+      out[name] = self.bootPhaseTimings[name]
+    end
+  end
+  return out
+end
+
 function FieldRuntime:_releaseAll()
   if self.assetNeeds then
     self.assetNeeds:dispose()

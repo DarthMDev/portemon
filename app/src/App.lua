@@ -8,6 +8,7 @@ local RomIconRecovery = require("romdump.src.source.RomIconRecovery")
 local DerivedCacheState = require("romdump.src.DerivedCacheState")
 local CacheService = require("app.src.CacheService")
 local DevicePreferences = require("app.src.DevicePreferences")
+local PerformanceOverlay = require("app.src.PerformanceOverlay")
 local HgssGame = require("game.hgss.src.HgssGame")
 local MainMenuComposition = require("app.src.mainmenu.MainMenuComposition")
 local SaveEditorState = require("app.src.saveeditor.SaveEditorState")
@@ -80,6 +81,12 @@ local BOOT_MAX_DURATION = 5
 ---@field startupAudioError string?|nil non-gating audio diagnostic
 ---@field _assetRuntime AppAssetRuntime?|nil one selected-epoch CPU runtime shared by every composition
 ---@field devicePreferences table<string, function>?|nil process-owned installation-wide device port, retained across saves and versions
+---@field _performanceOverlay table<string, function>?|nil process-owned host frame overlay, one instance for the App lifetime
+---@field _perfArmed boolean worker telemetry settled an identity under the full preset
+---@field _perfNextAt number? next eligible full-preset worker sample host time, nil when a sample is due at once
+---@field _perfEpoch integer? selection epoch the worker telemetry identity tracks
+---@field _perfQueue table<string, function>?|nil preparation queue the worker telemetry identity tracks
+---@field _perfRecordQueue table<string, function>?|nil preparation queue synchronous main-thread recording follows
 ---@field inputProfile InputProfile process-owned physical gamepad normalization and active-input record
 ---@field _swallowedPointers table<string, boolean> pointer releases owned by startup during a transfer
 ---@field _bootSwallowedInputs table<string, boolean> held initiating boot inputs consumed before a route
@@ -343,7 +350,16 @@ end
 -- the shared decoded owner have released what they borrowed from it. The
 -- process service is reused; stale results cannot publish afterwards.
 function App._retireSelection()
+  -- Retiring the selection retires its worker observation too: the service
+  -- display goes unavailable at once and the overlay drops its worker and
+  -- resource histories while the shared frame history survives. The next
+  -- selection re-arms from a clean identity with an immediate first sample.
+  if App._performanceOverlay ~= nil then
+    App._performanceOverlay:suspend()
+  end
+  App._disarmWorkerTelemetry()
   App.setState(nil)
+  App._stopAssetRecording()
   -- A retired selection owns no execution policy: the replacement epoch starts
   -- under the ordinary interactive policy until its own presentation reports.
   App._cacheLoading = false
@@ -381,6 +397,9 @@ function App._releaseAssetRuntime()
   if record == nil then
     return
   end
+  -- Recording never outlives its queue: disable before the release joins
+  -- the worker, never after.
+  App._stopAssetRecording()
   -- Later owners borrow resources released by earlier owners, so do not
   -- advance teardown when one owner fails. Keep the record available for the
   -- next close attempt and prohibit a replacement selection from orphaning it.
@@ -456,6 +475,9 @@ function App._ensureAssetRuntime(epoch)
     preparationQueue = queueOrError,
   }
   App._assetRuntime = record
+  -- A queue installed mid-update still records before subsequent state
+  -- work when the full preset and an eligible host own the frame.
+  App._syncAssetRecording()
   return record
 end
 
@@ -1714,6 +1736,10 @@ function App.load(opts)
   App.startupAudioError = nil
   App._assetRuntime = nil
   App._cacheLoading = false
+  App._perfArmed = false
+  App._perfNextAt = nil
+  App._perfEpoch = nil
+  App._perfQueue = nil
   App.setState(nil)
   love.graphics.setBackgroundColor(unpack(WindowConfig.BACKGROUND_COLOR))
   App.saveDir = love.filesystem.getSaveDirectory()
@@ -1727,6 +1753,15 @@ function App.load(opts)
   end
   App.devicePreferences = DevicePreferences.new({ storage = SaveFs.global(), setGain = setGain })
   App.inputProfile:setDevicePreferences(App.devicePreferences)
+  -- One process-owned frame overlay for the App lifetime: created beside
+  -- the device port so the committed preset applies before the first boot
+  -- paint. Reinitialization releases the prior instance first.
+  if App._performanceOverlay ~= nil then
+    App._performanceOverlay:release()
+    App._performanceOverlay = nil
+  end
+  App._performanceOverlay = PerformanceOverlay.new()
+  App._syncPerformanceOverlay()
   if love.joystick ~= nil and type(love.joystick.getJoysticks) == "function" then
     for _, joystick in ipairs(love.joystick.getJoysticks()) do
       App.inputProfile:onAdded(joystick)
@@ -2182,7 +2217,335 @@ function App._syncCacheExecutionPolicy()
   service:setExecutionPolicy(epoch, loading)
 end
 
+-- Resolves whether the Shift modifier is physically held for the
+-- developer-only diagnostics chord. Absent keyboards never report held.
+---@return boolean
+local function shiftHeld()
+  local keyboard = love and love.keyboard
+  if type(keyboard) ~= "table" or type(keyboard.isDown) ~= "function" then
+    return false
+  end
+  local ok, held = pcall(keyboard.isDown, "lshift", "rshift")
+  return ok and held == true
+end
+
+---@return boolean graphics host able to present, fail-open when unprobed
+local function graphicsHostActive()
+  local graphics = love and love.graphics
+  if type(graphics) ~= "table" or type(graphics.isActive) ~= "function" then
+    return true
+  end
+  local ok, active = pcall(graphics.isActive)
+  if not ok then
+    return true
+  end
+  return active ~= false
+end
+
+-- Synchronizes the process overlay with the effective preset and marks
+-- host discontinuities: unfocused, nonpresentable, or inactive graphics
+-- freeze the active-time histories without synthesizing samples. Nil-safe
+-- for compositions booted without the application shell.
+function App._syncPerformanceOverlay()
+  local overlay = App._performanceOverlay
+  if overlay == nil then
+    return
+  end
+  local port = App.devicePreferences
+  if type(port) == "table" and type(port.performanceOverlayMode) == "function" then
+    local ok, mode = pcall(port.performanceOverlayMode)
+    if ok and type(mode) == "string" and overlay:mode() ~= mode then
+      overlay:setMode(mode)
+    end
+  end
+  if App._foreground ~= true or App._touchGamepadSuspended or not graphicsHostActive() then
+    overlay:suspend()
+  end
+end
+
+-- Samples one host frame interval at the eligible draw entry, before state
+-- and touch painting. Unfocused, nonpresentable, or inactive hosts suspend
+-- instead so genuine loader frames still count while covered gaps never do.
+function App._samplePerformanceOverlay()
+  local overlay = App._performanceOverlay
+  if overlay == nil or overlay:mode() == "off" then
+    return
+  end
+  if App._foreground ~= true or App._touchGamepadSuspended or not graphicsHostActive() then
+    overlay:suspend()
+    return
+  end
+  local timer = love and love.timer
+  if type(timer) ~= "table" or type(timer.getTime) ~= "function" then
+    overlay:suspend()
+    return
+  end
+  overlay:sampleFrame(timer.getTime())
+end
+
+-- Monotonic host seconds for worker telemetry pacing and receipt stamps.
+-- Shares the timer the frame sampler reads, so snapshot timelines stay in
+-- one clock domain. Nil when the host timer is unavailable: telemetry then
+-- skips the tick rather than guessing a time.
+---@return number? host seconds
+local function hostNowSeconds()
+  local timer = love ~= nil and love.timer or nil
+  if type(timer) ~= "table" or type(timer.getTime) ~= "function" then
+    return nil
+  end
+  local ok, now = pcall(timer.getTime)
+  if not ok or type(now) ~= "number" or now ~= now then
+    return nil
+  end
+  return now
+end
+
+-- Full-preset worker sampling pace: at most one compiler pull plus one
+-- preparation snapshot per quarter-second, with no catch-up backlog.
+local WORKER_TELEMETRY_INTERVAL = 0.25
+
+-- Drops the worker telemetry identity without touching the overlay: the next
+-- eligible full-preset tick re-arms from a clean identity and samples at
+-- once. Only the armed-to-idle transition reaches the service, so steady
+-- simpler presets never query and never disturb a settled controller.
+function App._disarmWorkerTelemetry()
+  if App._perfArmed ~= true and App._perfNextAt == nil and App._perfEpoch == nil and App._perfQueue == nil then
+    return
+  end
+  App._perfArmed = false
+  App._perfNextAt = nil
+  App._perfEpoch = nil
+  App._perfQueue = nil
+  local service = App.service
+  if service ~= nil then
+    service:clearPerformance()
+  end
+end
+
+-- Stops synchronous main-thread recording on the tracked queue without
+-- touching the overlay: suspension, invalid drawables, and selection
+-- retirement all park the accumulator while frame history survives.
+function App._stopAssetRecording()
+  local queue = App._perfRecordQueue
+  App._perfRecordQueue = nil
+  if queue ~= nil then
+    pcall(function()
+      queue:setPerformanceRecording(false)
+    end)
+  end
+end
+
+-- The live selected-epoch preparation queue, or nil when no runtime is
+-- selected or the runtime belongs to a retired epoch. Never creates one:
+-- only the already-selected owner is ever observed or recorded.
+---@return table<string, unknown>? live selected queue or nil
+local function selectedPreparationQueue()
+  local epoch = App.epoch
+  local runtime = App._assetRuntime
+  if type(epoch) ~= "number" or runtime == nil or runtime.epoch ~= epoch then
+    return nil
+  end
+  return runtime.preparationQueue
+end
+
+---@return boolean whether main-thread recording may run this frame
+local function assetRecordingEligible()
+  if App._foreground ~= true or App._touchGamepadSuspended then
+    return false
+  end
+  return graphicsHostActive()
+end
+
+-- Synchronizes synchronous main-thread recording with the effective preset
+-- and foreground eligibility before state work runs. FULL plus an eligible
+-- host enables the live queue; anything else parks the tracked queue. A
+-- queue identity change retires the overlay's gate/work histories so no
+-- work from the old owner ever attaches to the new one; C01 frame history
+-- survives. Queues without the recording seam are never touched.
+function App._syncAssetRecording()
+  local overlay = App._performanceOverlay
+  local full = overlay ~= nil and overlay:mode() == "full"
+  local queue = selectedPreparationQueue()
+  if queue ~= nil then
+    if
+      type(queue.setPerformanceRecording) ~= "function"
+      or type(queue.performanceRecording) ~= "function"
+      or type(queue.takePerformanceWork) ~= "function"
+    then
+      queue = nil
+    end
+  end
+  local want = nil
+  if full and queue ~= nil and assetRecordingEligible() then
+    want = queue
+  end
+  if App._perfRecordQueue ~= want then
+    App._stopAssetRecording()
+    if want ~= nil then
+      App._perfRecordQueue = want
+      pcall(function()
+        want:setPerformanceRecording(true)
+      end)
+    end
+    if overlay ~= nil and overlay:mode() == "full" then
+      overlay:clearAssetObservations()
+    end
+    return
+  end
+  if want ~= nil then
+    local recording = want:performanceRecording()
+    if recording ~= true then
+      -- Re-arm when the flag was lost under us (for example a queue the
+      -- update installed after the last sync) without touching identity.
+      pcall(function()
+        want:setPerformanceRecording(true)
+      end)
+    end
+  end
+end
+
+-- Observes one foreground gate and drains one frame of measured
+-- main-thread work at the eligible draw entry, immediately after the C01
+-- frame sample the same entry took. A missing state seam projects no gate
+-- and a missing queue leaves work unknown without blocking the gate.
+-- FULL only; never polls readiness or drives asset work.
+function App._observeAssetGate()
+  local overlay = App._performanceOverlay
+  if overlay == nil or overlay:mode() ~= "full" then
+    return
+  end
+  if App._foreground ~= true or App._touchGamepadSuspended or not graphicsHostActive() then
+    return
+  end
+  local work = nil
+  local queue = selectedPreparationQueue()
+  if queue ~= nil and type(queue.takePerformanceWork) == "function" then
+    local ok, record = pcall(function()
+      return queue:takePerformanceWork()
+    end)
+    if ok and type(record) == "table" then
+      local function scalar(value)
+        if type(value) == "number" and value == value and value >= 0 and value < math.huge then
+          return value
+        end
+        return 0
+      end
+      local function tally(value)
+        local counted = scalar(value)
+        if counted % 1 ~= 0 then
+          return 0
+        end
+        return counted
+      end
+      work = {
+        preparationSeconds = scalar(record.preparationSeconds),
+        preparationCount = tally(record.preparationCount),
+        preparationMaxSeconds = scalar(record.preparationMaxSeconds),
+        realizationSeconds = scalar(record.realizationSeconds),
+        realizationCount = tally(record.realizationCount),
+        realizationMaxSeconds = scalar(record.realizationMaxSeconds),
+      }
+    end
+  end
+  local category, label = nil, nil
+  local state = App.state
+  if state ~= nil and type(state.performanceWait) == "function" then
+    local ok, gateCategory, gateLabel = pcall(state.performanceWait, state)
+    if ok then
+      category, label = gateCategory, gateLabel
+    end
+  end
+  overlay:observeAssetFrame(category, label, work)
+end
+
+-- Samples one worker observation for the full preset after the normal
+-- service, state, and execution-policy work: polls the compiler service,
+-- snapshots the selected preparation queue only when it still belongs to the
+-- live epoch, and hands both to the overlay stamped with the local receipt
+-- time. Anything unavailable stays nil so the overlay renders unavailable
+-- instead of idle zero. The service and the overlay own staleness and rate
+-- history; this layer owns only pacing and the selected-queue identity.
+-- Never creates a runtime or a worker to observe it: only already-selected
+-- owners are borrowed. Readiness, admission, and the execution policy are
+-- untouched; the observational query is the service's own nonblocking path.
+function App._updateWorkerTelemetry()
+  local overlay = App._performanceOverlay
+  if overlay == nil or overlay:mode() ~= "full" then
+    App._disarmWorkerTelemetry()
+    return
+  end
+  if App._foreground ~= true or App._touchGamepadSuspended or not graphicsHostActive() then
+    return
+  end
+  local now = hostNowSeconds()
+  if now == nil then
+    return
+  end
+  local epoch = App.epoch
+  local runtime = App._assetRuntime
+  local queue = nil
+  if type(epoch) == "number" and runtime ~= nil and runtime.epoch == epoch then
+    queue = runtime.preparationQueue
+  end
+  if App._perfArmed == true and (App._perfEpoch ~= epoch or App._perfQueue ~= queue) then
+    -- Selection, epoch, or queue turnover: the old observation can never
+    -- repopulate the new identity. Mark the service display stale, drop the
+    -- overlay worker histories while the frame history survives, and sample
+    -- the new identity at once below.
+    local service = App.service
+    if service ~= nil then
+      service:clearPerformance()
+    end
+    overlay:suspend()
+    App._perfNextAt = nil
+  end
+  App._perfArmed = true
+  App._perfEpoch = epoch
+  App._perfQueue = queue
+  if App._perfNextAt ~= nil and now < App._perfNextAt then
+    return
+  end
+  App._perfNextAt = now + WORKER_TELEMETRY_INTERVAL
+  local compiler = nil
+  local service = App.service
+  if service ~= nil and type(epoch) == "number" and App.selectedVersionId ~= nil then
+    compiler = service:pollPerformance(epoch, now)
+  end
+  local preparation = nil
+  if queue ~= nil then
+    preparation = queue:performanceSnapshot()
+  end
+  overlay:setWorkerSnapshots(compiler, preparation, now)
+end
+
+-- Paints the overlay last on the host composition inside the published
+-- safe rectangle. Never changes state layout or claims pointer input.
+function App._paintPerformanceOverlay()
+  local overlay = App._performanceOverlay
+  if overlay == nil or overlay:mode() == "off" then
+    return
+  end
+  if App._foreground ~= true or App._touchGamepadSuspended then
+    return
+  end
+  local rect = App._safeRect
+  if type(rect) ~= "table" then
+    return
+  end
+  local graphics = love and love.graphics
+  if type(graphics) ~= "table" then
+    return
+  end
+  local ratio = App.pixelRatio
+  if type(ratio) ~= "number" then
+    ratio = 1
+  end
+  overlay:draw(graphics, rect, ratio)
+end
+
 function App.update(dt)
+  App._syncPerformanceOverlay()
+  App._syncAssetRecording()
   App._syncDrawableSize()
   App._reconcileHaptics()
   if App._touchGamepadSuspended then
@@ -2256,6 +2619,7 @@ function App.update(dt)
     end
   end
   App._syncCacheExecutionPolicy()
+  App._updateWorkerTelemetry()
   if App._touchGamepad ~= nil then
     App._touchGamepad:sync()
   end
@@ -2373,6 +2737,11 @@ function App._publishDrawableSize(width, height, pixelRatio, safeRect)
       end
     end
     App._touchGamepadSuspended = true
+    if App._performanceOverlay ~= nil then
+      App._performanceOverlay:suspend()
+    end
+    App._disarmWorkerTelemetry()
+    App._stopAssetRecording()
     return
   end
   local changed = App._forceDisplayPublication
@@ -2507,6 +2876,7 @@ function App._reconcileTouchMode()
 end
 
 function App.draw()
+  App._syncPerformanceOverlay()
   App._reconcileTouchMode()
   if App._touchGamepadSuspended then
     App._syncDrawableSize()
@@ -2514,6 +2884,9 @@ function App.draw()
   if App._touchGamepadSuspended then
     return
   end
+  App._syncAssetRecording()
+  App._samplePerformanceOverlay()
+  App._observeAssetGate()
   love.graphics.setColor(1, 1, 1, 1)
   if App._bootIntro ~= nil then
     App._bootIntro:draw()
@@ -2527,6 +2900,7 @@ function App.draw()
   if App._touchGamepad ~= nil then
     App._touchGamepad:draw()
   end
+  App._paintPerformanceOverlay()
 end
 
 function App.filedropped(file)
@@ -2562,6 +2936,28 @@ local function pointerInSafe(x, y)
 end
 
 function App.keypressed(key, scancode, isrepeat)
+  -- The host performance shortcut is consumed before boot interruption,
+  -- input-profile observation, and game routing. Plain F3 steps the
+  -- session-only effective preset without IO; Shift+F3 reaches the
+  -- developer-only diagnostics command in dev builds and never cycles.
+  if key == "f3" then
+    if not isrepeat then
+      if shiftHeld() then
+        if App.opts ~= nil and App.opts.dev == true then
+          local state = App.state
+          if state ~= nil and type(state.toggleDeveloperDiagnostics) == "function" then
+            state:toggleDeveloperDiagnostics()
+          end
+        end
+      else
+        local port = App.devicePreferences
+        if type(port) == "table" and type(port.cyclePerformanceOverlay) == "function" then
+          port:cyclePerformanceOverlay()
+        end
+      end
+    end
+    return
+  end
   if key == "f11" then
     if not isrepeat then
       love.window.setFullscreen(not love.window.getFullscreen())
@@ -2595,6 +2991,9 @@ function App.keypressed(key, scancode, isrepeat)
 end
 
 function App.keyreleased(key, scancode)
+  if key == "f3" then
+    return
+  end
   local identity = "key:" .. key
   if App._bootSwallowedInputs[identity] then
     releaseBootInput(identity)
@@ -2865,7 +3264,12 @@ end
 
 function App.focus(focused)
   App._foreground = focused == true
+  if App._performanceOverlay ~= nil and not focused then
+    App._performanceOverlay:suspend()
+  end
   if not focused then
+    App._disarmWorkerTelemetry()
+    App._stopAssetRecording()
     if App._touchGamepad ~= nil then
       App._touchGamepad:cancel()
     end
@@ -2953,6 +3357,10 @@ function App.quit()
   App._displayContext = nil
   App._importAttempt = nil
   App.importer = nil
+  if App._performanceOverlay ~= nil then
+    App._performanceOverlay:release()
+    App._performanceOverlay = nil
+  end
 end
 
 return App

@@ -12,9 +12,12 @@
 -- math) so no loader rescan of the decoded vertices happens per draw or
 -- placement. Failure has two scopes: a construction wrapped in build()
 -- releases everything the construction created (the loaders wrap their whole
--- scene build in one, on a pool created immediately before), while a single
--- acquire outside a build releases only the object that failed acquisition
--- itself created, never the resources a live scene is drawing. The pool knows
+-- scene build in one, on a pool created immediately before), while an
+-- incremental admission wrapped in admit() releases only the objects the
+-- admitted fn itself acquired, never the resources a live scene is drawing.
+-- A single acquire outside either wrapper releases only the object that
+-- failed acquisition itself created, never the resources a live scene is
+-- drawing. The pool knows
 -- nothing about maps, neighbors, materials, or transforms; those stay in
 -- the loaders. CPU-side, the pool borrows the selected session's preparation
 -- queue and decoded owner: a geometry acquisition that needs worker decode
@@ -114,6 +117,23 @@ local function guarded(pool, fn)
     end
     error(err)
   end
+end
+
+-- Monotonic host seconds for an enabled mesh realization scope, or nil
+-- when the host timer is unavailable. Never called unless the queue is
+-- recording: disabled scopes perform no timer read at all.
+---@return number? seconds or nil
+local function meshRealizationNow()
+  local host = rawget(_G, "love")
+  local timer = host ~= nil and host.timer or nil
+  if type(timer) ~= "table" or type(timer.getTime) ~= "function" then
+    return nil
+  end
+  local ok, now = pcall(timer.getTime)
+  if not ok or type(now) ~= "number" then
+    return nil
+  end
+  return now
 end
 
 -- One live physical coverage shares immutable vertex/index payloads across
@@ -675,44 +695,70 @@ function GpuAssetPool:meshFromPrepared(path, prepared)
   if borrowed ~= nil then
     return borrowed
   end
-  guarded(self, function()
-    assert(
-      type(prepared) == "table" and prepared.vertexData and prepared.indexData,
-      "prepared mesh payload is required"
-    )
-    assert(
-      prepared.indexType == "uint16" or prepared.indexType == "uint32",
-      "prepared mesh index type must be uint16 or uint32"
-    )
-    local mesh = self.graphics.newMesh(VertexFormat.LAYOUT, prepared.vertexCount, "triangles", "static")
-    ---@cast mesh GpuAssetPool.Mesh
-    -- Record ownership before the failure-capable upload steps, exactly
-    -- like the synchronous path, so a later failure pops and releases
-    -- exactly this mesh instead of orphaning it.
-    self.meshes[#self.meshes + 1] = mesh
-    if prepared.vertexCount == 0 then
-      Errors.raise(ErrorCodes.SCENE_DESC_EMPTY_MESH, "a mesh must have at least one vertex", { path = key })
+  -- Time only the actual main-thread miss scope (mesh creation plus
+  -- driver upload): cache and group hits returned above and never count.
+  -- The timer reads at most twice per miss and only while the queue
+  -- records; disabled or timerless hosts change nothing.
+  local queue = self._queue
+  local started = nil
+  if queue ~= nil and type(queue.performanceRecording) == "function" and queue:performanceRecording() then
+    started = meshRealizationNow()
+  end
+  local function realizeMesh()
+    guarded(self, function()
+      assert(
+        type(prepared) == "table" and prepared.vertexData and prepared.indexData,
+        "prepared mesh payload is required"
+      )
+      assert(
+        prepared.indexType == "uint16" or prepared.indexType == "uint32",
+        "prepared mesh index type must be uint16 or uint32"
+      )
+      local mesh = self.graphics.newMesh(VertexFormat.LAYOUT, prepared.vertexCount, "triangles", "static")
+      ---@cast mesh GpuAssetPool.Mesh
+      -- Record ownership before the failure-capable upload steps, exactly
+      -- like the synchronous path, so a later failure pops and releases
+      -- exactly this mesh instead of orphaning it.
+      self.meshes[#self.meshes + 1] = mesh
+      if prepared.vertexCount == 0 then
+        Errors.raise(ErrorCodes.SCENE_DESC_EMPTY_MESH, "a mesh must have at least one vertex", { path = key })
+      end
+      mesh:setVertices(prepared.vertexData)
+      mesh:setVertexMap(prepared.indexData, prepared.indexType)
+      local triangleCount = prepared.indexCount / 3
+      ---@cast triangleCount integer
+      entry = {
+        mesh = mesh,
+        triangles = triangleCount,
+        center = { prepared.centerX, prepared.centerY, prepared.centerZ },
+        bounds = {
+          minX = prepared.minX,
+          maxX = prepared.maxX,
+          minY = prepared.minY,
+          maxY = prepared.maxY,
+          minZ = prepared.minZ,
+          maxZ = prepared.maxZ,
+        },
+      }
+      self._meshCache[key] = entry
+      self.triangles = self.triangles + entry.triangles
+    end)
+  end
+  if started ~= nil then
+    -- The guarded rollback already released the partial mesh on failure:
+    -- the elapsed scope is still measured, then the original error
+    -- propagates with its message intact.
+    local ok, err = pcall(realizeMesh)
+    local finished = meshRealizationNow()
+    if finished ~= nil and queue ~= nil then
+      queue:recordPerformanceWork("realization", finished - started)
     end
-    mesh:setVertices(prepared.vertexData)
-    mesh:setVertexMap(prepared.indexData, prepared.indexType)
-    local triangleCount = prepared.indexCount / 3
-    ---@cast triangleCount integer
-    entry = {
-      mesh = mesh,
-      triangles = triangleCount,
-      center = { prepared.centerX, prepared.centerY, prepared.centerZ },
-      bounds = {
-        minX = prepared.minX,
-        maxX = prepared.maxX,
-        minY = prepared.minY,
-        maxY = prepared.maxY,
-        minZ = prepared.minZ,
-        maxZ = prepared.maxZ,
-      },
-    }
-    self._meshCache[key] = entry
-    self.triangles = self.triangles + entry.triangles
-  end)
+    if not ok then
+      error(err, 0)
+    end
+  else
+    realizeMesh()
+  end
   -- Publication happens only after mesh creation, vertex upload, and
   -- index-map upload all succeed: an upload failure publishes nothing and
   -- the guarded rollback already released the partial mesh.
@@ -809,6 +855,231 @@ function GpuAssetPool:release()
   self.triangles = 0
 end
 
+-- Admit one incremental acquisition against this live pool: on failure only
+-- the resources fn itself acquired are released, never the pool's prior
+-- live scene. This is the only rollback wrapper for published pools;
+-- build() below stays the fresh-scene construction wrapper and asserts
+-- the pool owns nothing. A failed admission publishes nothing and leaves
+-- earlier live meshes/leases, dedup caches, and triangle stats unchanged.
+---@param fn fun(): unknown?
+---@return unknown
+function GpuAssetPool:admit(fn)
+  assert(type(fn) == "function", "GpuAssetPool:admit requires a function")
+  local snap = self:checkpoint()
+  local ok, result = pcall(fn)
+  if ok then
+    return result
+  end
+  self:rollbackTo(snap)
+  error(result, 0)
+end
+
+-- Nonblocking mesh acquisition: returns the cached entry when resident,
+-- borrows a live group entry when a sibling already published it, and
+-- otherwise polls the worker once. A pending decode returns nil without
+-- waiting; a ready decode realizes immediately through meshFromPrepared
+-- (which republishes group entries correctly). A failed decode raises.
+-- Callers pre-enroll with prefetchGeometry and drive request/isReady
+-- admission before effect start; draw paths use this and skip pending
+-- kinds instead of stalling the frame.
+---@param reference string|ModelAsset.GeometryReference
+---@return GpuAssetPool.MeshEntry?
+function GpuAssetPool:tryMeshFor(reference)
+  local key = assetKey(reference)
+  local entry = self._meshCache[key]
+  if entry ~= nil then
+    return entry
+  end
+  local borrowed = borrowGroupEntry(self, key)
+  if borrowed ~= nil then
+    return borrowed
+  end
+  local queue = assert(self._queue, "geometry acquisition requires the selected preparation queue")
+  local token = self:_takeGeometryPrefetch(key)
+  if token == nil then
+    local kind, source = geometryRequest(reference)
+    token = queue:request(kind, source, "demand")
+  end
+  local status, failure = queue:poll(token)
+  if status == "pending" then
+    self._geometryPrefetch[key] = token
+    return nil
+  end
+  if status ~= "ready" then
+    self:_takeGeometryPrefetch(key)
+    pcall(queue.cancel, queue, token)
+    error("geometry " .. key .. " is not ready: " .. tostring(failure), 0)
+  end
+  local lease = queue:take(token)
+  local ok, realized = pcall(function()
+    return self:meshFromPrepared(reference, preparedPayload(lease, reference))
+  end)
+  self:_returnPrepared(lease)
+  if not ok then
+    error(realized, 0)
+  end
+  return realized --[[@as table]]
+end
+
+-- Nonblocking texture borrow: returns the held sampling handle when the
+-- scene already borrowed it, promotes a prefetched ticket and polls once
+-- otherwise. A pending classification returns nil without waiting; a ready
+-- one acquires the lease and publishes the stable handle. A failed request
+-- raises. Draw paths use this and skip pending materials; admission owners
+-- pre-enroll with prefetchShared and gate effect start on readiness.
+---@param path string|ModelAsset.TextureReference?
+---@param wrapX string
+---@param wrapY string
+---@return GpuAssetPool.SamplingHandle?
+function GpuAssetPool:trySharedImage(path, wrapX, wrapY)
+  if path == nil then
+    return nil
+  end
+  local images = assert(self._imageAssets, "GpuAssetPool requires a session image owner for textures")
+  checkWrap(assetKey(path), wrapX, wrapY)
+  local key = pooledKey(path, wrapX, wrapY)
+  local held = self._pooledByKey[key]
+  if held ~= nil then
+    return held
+  end
+  local token = self._imageTokens[key]
+  if token == nil then
+    token = images:request(path, sharedSampler(wrapX, wrapY), "demand")
+    self._imageTokens[key] = token
+  else
+    images:promote(token)
+  end
+  local status, failure = images:poll(token)
+  if status == "pending" then
+    return nil
+  end
+  self._imageTokens[key] = nil
+  if status ~= "ready" then
+    pcall(images.cancel, images, token)
+    error("shared image " .. assetKey(path) .. " is not ready: " .. tostring(failure), 0)
+  end
+  local lease = images:acquire(token)
+  ---@type GpuAssetPool.SamplingHandle
+  local handle = { image = lease.image, palette = lease.palette, kind = lease.kind, indexed = lease.kind == "r8" }
+  self._pooledByKey[key] = handle
+  self._imageLeases[#self._imageLeases + 1] = lease
+  return handle
+end
+
+---@return table<string, unknown> snapshot of live-pool ownership counts and key sets
+function GpuAssetPool:checkpoint()
+  local meshKeys = {}
+  for key in pairs(self._meshCache) do
+    meshKeys[key] = true
+  end
+  local pooledKeys = {}
+  for key in pairs(self._pooledByKey) do
+    pooledKeys[key] = true
+  end
+  local imageTokens = {}
+  for key in pairs(self._imageTokens) do
+    imageTokens[key] = true
+  end
+  local prefetch = {}
+  for key in pairs(self._geometryPrefetch) do
+    prefetch[key] = true
+  end
+  return {
+    meshes = #self.meshes,
+    triangles = self.triangles,
+    leases = #self._imageLeases,
+    meshKeys = meshKeys,
+    pooledKeys = pooledKeys,
+    imageTokens = imageTokens,
+    prefetch = prefetch,
+  }
+end
+
+-- Release only the delta acquired since checkpoint(), never prior live
+-- resources. Shared group meshes with a surviving owner are dereferenced
+-- without releasing the GPU object. Used by lazy effect admission to drop
+-- a failed kind's own partial work while keeping earlier kinds resident.
+---@param snap table<string, unknown>
+function GpuAssetPool:rollbackTo(snap)
+  local queue = self._queue
+  if queue ~= nil then
+    for key, token in pairs(self._geometryPrefetch) do
+      if
+        not (snap.prefetch --[[@as table]])[key]
+      then
+        self._geometryPrefetch[key] = nil
+        pcall(queue.cancel, queue, token)
+      end
+    end
+  end
+  local images = self._imageAssets
+  for key, token in pairs(self._imageTokens) do
+    if
+      not (snap.imageTokens --[[@as table]])[key]
+    then
+      self._imageTokens[key] = nil
+      if images ~= nil then
+        pcall(images.cancel, images, token)
+      end
+    end
+  end
+  if images ~= nil then
+    for index = #self._imageLeases, snap.leases --[[@as integer]] + 1, -1 do
+      local lease = self._imageLeases[index]
+      self._imageLeases[index] = nil
+      pcall(images.release, images, lease)
+    end
+  end
+  for key in pairs(self._pooledByKey) do
+    if
+      not (snap.pooledKeys --[[@as table]])[key]
+    then
+      self._pooledByKey[key] = nil
+    end
+  end
+  local shared = groupEntries(self)
+  for key in pairs(self._meshCache) do
+    if
+      not (snap.meshKeys --[[@as table]])[key]
+    then
+      local entry = self._meshCache[key]
+      self._meshCache[key] = nil
+      if entry ~= nil then
+        for index = #self.meshes, 1, -1 do
+          if self.meshes[index] == entry.mesh then
+            table.remove(self.meshes, index)
+            break
+          end
+        end
+        self.triangles = self.triangles - (entry.triangles or 0)
+        local survivor = false
+        if shared ~= nil then
+          local record = shared[key]
+          if record ~= nil then
+            record.owners = record.owners - 1
+            if record.owners <= 0 then
+              shared[key] = nil
+            else
+              survivor = true
+            end
+          end
+        end
+        if not survivor then
+          local mesh = entry.mesh
+          pcall(function()
+            mesh:release()
+          end)
+        end
+      end
+    end
+  end
+  if
+    #self.meshes == snap.meshes --[[@as integer]]
+  then
+    self.triangles = snap.triangles --[[@as integer]]
+  end
+end
+
 -- Run the scene construction against this (freshly created) pool: the
 -- loaders create the pool and immediately wrap their whole build in build().
 -- On failure everything the construction acquired is released (dedup caches
@@ -821,10 +1092,14 @@ end
 ---@return unknown
 function GpuAssetPool:build(fn)
   assert(type(fn) == "function", "GpuAssetPool:build requires a function")
+  assert(
+    #self.meshes == 0 and #self._imageLeases == 0 and next(self._meshCache) == nil,
+    "GpuAssetPool:build wraps fresh scene construction only; live pools admit incrementally"
+  )
   local ok, result = pcall(fn)
   if not ok then
     self:release()
-    error(result)
+    error(result, 0)
   end
   return result
 end

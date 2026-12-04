@@ -125,6 +125,7 @@ function FieldPreparationState.new(options)
     loaderArtObserved = false,
     loaderArtFailure = nil,
     drawObserved = false,
+    _perfWait = nil,
   }, FieldPreparationState)
   -- The themed stage is painted from the first frame, so its walking
   -- sprites are enrolled with it: the shared worker starts compiling the
@@ -195,6 +196,10 @@ function FieldPreparationState:_pollMilestone(name, kind)
     else
       self.runtimeReady = true
     end
+  else
+    -- A still-pending required milestone genuinely holds the transfer:
+    -- the phase is proven, so this is a compilation gate.
+    self._perfWait = "compilation"
   end
 end
 
@@ -277,6 +282,7 @@ function FieldPreparationState:_pollGeometry()
     error(failure, 0)
   end
   if not ready then
+    self._perfWait = "compilation"
     return
   end
   if not self.runtimeReady then
@@ -301,34 +307,32 @@ function FieldPreparationState:_pollGeometry()
   end
 end
 
--- Continue transfer: the destination demand, the staged scene/coverage
--- entry, the static runtime, and one genuine loader frame must all be
--- ready. The staged transfer moves the resident loader (and any prepared
--- outdoor coverage) into the field instead of finishing anything
--- synchronously at commit; a construction failure releases the unclaimed
--- transfer exactly once instead of leaking a second resident copy.
+-- Continue transfer: the single staged entry owns the authoritative
+-- destination demand (destination plus the required neighbor closure for safe
+-- first movement), the resident scene task, and any prepared outdoor coverage.
+-- The static runtime and one genuine loader frame must also be ready. The
+-- staged transfer moves the resident loader (and any prepared outdoor coverage)
+-- into the field instead of finishing anything synchronously at commit; a
+-- construction failure releases the unclaimed transfer exactly once instead of
+-- leaking a second resident copy.
 function FieldPreparationState:_pollContinueGeometry()
-  local target = assert(self.target, "geometry demand requires its target")
-  local loader = assert(self.loader, "geometry demand requires the retained planning loader")
-  -- Save entry holds the field until the neighbor ring stages: an
-  -- initial outdoor arrival presents with its first moves already
-  -- compiled. Indoor targets carry no physical ring, so the option is a
-  -- no-op for them.
-  local ready, failure = loader:requestLocation(target.idOrSymbol, target.fieldX, target.fieldZ, "required", {
-    neighborUrgency = "required",
-  })
-  if failure ~= nil then
-    error(failure, 0)
-  end
-  if not ready then
+  local entry = self.preparedEntry
+  if entry == nil then
+    -- Staged destination builds once entry planning is ready; poll again
+    -- after the update creates it instead of failing the pending path.
     return
   end
-  local entry = assert(self.preparedEntry, "Continue transfer stages its saved destination")
   local entryReady, entryFailure = entry:poll("required")
   if entryFailure ~= nil then
     error(entryFailure, 0)
   end
   if not entryReady then
+    -- Destination staging overlaps runtime readiness and its phase is not
+    -- proven: a simultaneous still-pending required milestone keeps its
+    -- compilation gate instead.
+    if self._perfWait == nil then
+      self._perfWait = "assets"
+    end
     return
   end
   if not self.runtimeReady then
@@ -364,6 +368,23 @@ function FieldPreparationState:isPreparingAssets()
   return not self.transferred and not self.cancelled and self.phase ~= "done"
 end
 
+-- Read-only field-entry projection: the last update's actually pending
+-- branch, or nothing when the entry is ready, transferred, cancelled, or
+-- terminal. Ready-but-unpainted loader dwell, save loading, authored
+-- paint, and the transfer itself never count.
+---@return string? category or nil
+---@return string? static context or nil
+function FieldPreparationState:performanceWait()
+  if self.transferred or self.cancelled or self.phase == "done" then
+    return nil, nil
+  end
+  local pending = self._perfWait
+  if pending == "compilation" or pending == "preparation" or pending == "assets" then
+    return pending, "Field entry"
+  end
+  return nil, nil
+end
+
 function FieldPreparationState:update(dt)
   if self.loading ~= nil then
     self.loading:update(dt or 0)
@@ -371,6 +392,9 @@ function FieldPreparationState:update(dt)
   if self.transferred or self.cancelled or self.phase == "done" then
     return
   end
+  -- Fresh observation every tick: the branch polls below re-arm the
+  -- pending reason when the transfer is still genuinely held.
+  self._perfWait = nil
   self:_pollLoaderArt()
   if self.kind == "continue" and not self.loadAttempted then
     self:_loadContinue()
@@ -381,7 +405,12 @@ function FieldPreparationState:update(dt)
   if not self.runtimeReady then
     self:_pollMilestone("field-runtime", "runtime")
   end
-  if self.loader == nil then
+  if self.loader == nil and self.kind ~= "continue" then
+    -- Only the New Game handoff retains the metadata-only planning loader.
+    -- Continue stages its saved destination through the single
+    -- PreparedFieldEntry, which already owns the authoritative demand,
+    -- resident scene task, and outdoor coverage; a second planning loader
+    -- would re-evaluate the world and traverse the same demand twice.
     -- The loader needs entry planning, and for Continue the loaded
     -- record: neither entry waits for the static runtime to start
     -- destination work.
@@ -390,6 +419,10 @@ function FieldPreparationState:update(dt)
       return
     end
     self:_ensureLoader()
+  elseif self.kind == "continue" then
+    if self.record == nil then
+      return
+    end
   end
   if self.kind == "continue" and self.preparedEntry == nil and self.record ~= nil and self.planningReady then
     -- The staged destination needs entry planning (it reads the world

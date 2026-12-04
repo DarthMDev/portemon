@@ -143,6 +143,21 @@ end
 -- blocking asset-preparation screen. The host forwards the child's optional
 -- query so the launcher never inspects a concrete game composition, and a
 -- child without the query is ordinary gameplay.
+-- Forwards the developer-only diagnostics toggle to the active child once:
+-- the host owns no product diagnostics of its own, and a child without the
+-- command is ordinary gameplay.
+function Game:toggleDeveloperDiagnostics()
+  local state = self.state
+  if state == nil then
+    return
+  end
+  local toggle = state.toggleDeveloperDiagnostics
+  if type(toggle) ~= "function" then
+    return
+  end
+  toggle(state)
+end
+
 ---@return boolean
 function Game:isPreparingAssets()
   local state = self.state
@@ -154,6 +169,24 @@ function Game:isPreparingAssets()
     return false
   end
   return query(state) == true
+end
+
+-- Forwards the current child's read-only foreground asset-gate projection
+-- once: the actual pending requirement that prevents foreground advance,
+-- or nil, nil when the child is settled or has no such seam. A missing
+-- method is ordinary gameplay, not a readiness state.
+---@return string? category "compilation"|"preparation"|"assets" or nil
+---@return string? static context label or nil
+function Game:performanceWait()
+  local state = self.state
+  if state == nil then
+    return nil, nil
+  end
+  local query = state.performanceWait
+  if type(query) ~= "function" then
+    return nil, nil
+  end
+  return query(state)
 end
 
 ---@param result table<string, unknown>|nil
